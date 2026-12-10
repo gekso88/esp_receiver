@@ -18,6 +18,16 @@ const HISTORY_OPTIONS = { 1: "1 час", 6: "6 часов", 12: "12 часов",
 const COLOR = /^#[0-9a-f]{6}$/i;
 const HISTORY_REFRESH = 60000;
 const METRIC_FORMAT = new Intl.NumberFormat("ru", { maximumFractionDigits: 1 });
+const ALERT_SOUNDS = {
+  silent: { label: "Без звука", notes: [] },
+  chime: { label: "Мягкий звонок", notes: [523, 659, 784], duration: 0.16, wave: "sine" },
+  double: { label: "Двойной сигнал", notes: [880, 880], duration: 0.22, wave: "sine" },
+  alarm: { label: "Тревога", notes: [660, 940, 660, 940], duration: 0.14, wave: "triangle" },
+};
+const LIMITS = {
+  low: { label: "Нижний порог", compare: "Ниже", sound: "chime", icon: "mdi:arrow-down-bold-circle-outline" },
+  high: { label: "Верхний порог", compare: "Выше", sound: "alarm", icon: "mdi:arrow-up-bold-circle-outline" },
+};
 
 function element(tag, text = "", className = "") {
   const node = document.createElement(tag);
@@ -63,7 +73,22 @@ function normalizeConfig(config) {
     const id = sensorId(row.id);
     if (id === undefined || ids.has(id)) throw Error("У каждого датчика должен быть уникальный ID от 1 до 255.");
     ids.add(id);
-    return { ...row, id };
+    const normalized = { ...row, id };
+    for (const side of Object.keys(LIMITS)) {
+      const key = `${side}_threshold`;
+      const raw = row[key];
+      const threshold = typeof raw === "number" || typeof raw === "string" ? metricNumber(raw, false) : undefined;
+      if (threshold === undefined && raw != null && raw !== "") {
+        throw Error(`Датчик №${id}: укажите числовое значение порога.`);
+      }
+      if (threshold === undefined) delete normalized[key];
+      else normalized[key] = threshold;
+    }
+    if (normalized.low_threshold !== undefined && normalized.high_threshold !== undefined &&
+        normalized.low_threshold >= normalized.high_threshold) {
+      throw Error(`Датчик №${id}: нижний порог должен быть меньше верхнего.`);
+    }
+    return normalized;
   });
   return { ...config, gateway_id: gatewayId, sensors };
 }
@@ -151,6 +176,61 @@ function batteryIcon(percent) {
   return `mdi:battery-${Math.floor(percent / 10) * 10}`;
 }
 
+function thresholdState(sensor, data) {
+  const { metric, connection } = data;
+  if (metric.binary || metric.value === undefined || (connection === "offline" && metric.key !== "entity")) return undefined;
+  if (sensor.low_threshold !== undefined && metric.value < sensor.low_threshold) return "low";
+  if (sensor.high_threshold !== undefined && metric.value > sensor.high_threshold) return "high";
+  return "normal";
+}
+
+function soundFor(sensor, side) {
+  const selected = sensor[`${side}_sound`];
+  return Object.hasOwn(ALERT_SOUNDS, selected) ? selected : LIMITS[side].sound;
+}
+
+function thresholdMessage(side, sensor, metric) {
+  const boundary = String(sensor[`${side}_threshold`]).replace(".", ",");
+  const unit = metric.unit ? ` ${metric.unit}` : "";
+  return `${LIMITS[side].compare} порога: ${boundary}${unit}`;
+}
+
+async function openAudio() {
+  const Context = window.AudioContext || window.webkitAudioContext;
+  if (!Context) throw Error("Браузер не поддерживает звук.");
+  const context = new Context();
+  try {
+    await context.resume();
+    return context;
+  } catch (error) {
+    await context.close();
+    throw error;
+  }
+}
+
+function playAlertSound(context, sound, start = context.currentTime + 0.025) {
+  const { notes, duration, wave } = ALERT_SOUNDS[sound];
+  notes.forEach((frequency, index) => {
+    const time = start + index * (duration + 0.07);
+    const oscillator = context.createOscillator();
+    const volume = context.createGain();
+    oscillator.type = wave;
+    oscillator.frequency.value = frequency;
+    volume.gain.setValueAtTime(0.001, time);
+    volume.gain.exponentialRampToValueAtTime(0.14, time + 0.025);
+    volume.gain.exponentialRampToValueAtTime(0.001, time + duration);
+    oscillator.connect(volume);
+    volume.connect(context.destination);
+    oscillator.onended = () => {
+      oscillator.disconnect();
+      volume.disconnect();
+    };
+    oscillator.start(time);
+    oscillator.stop(time + duration);
+  });
+  return start + notes.length * ((duration || 0) + 0.07);
+}
+
 function historyHours(sensor) {
   const hours = Number(sensor.history_hours);
   return Object.hasOwn(HISTORY_OPTIONS, hours) ? hours : 6;
@@ -233,13 +313,17 @@ function metricVisual(view, metric, history, hours) {
   return graphic;
 }
 
-function automationYaml(trigger, data, alertText) {
+function automationYaml(trigger, data, sensor) {
   const quote = value => JSON.stringify(String(value));
   const details = {
-    water: [data.ids.water, "Вода", alertText || DEFAULT_ALERT, "state", 'to: "on"'],
+    water: [data.ids.water, "Вода", sensor.alert_text || DEFAULT_ALERT, "state", 'to: "on"'],
     connection: [data.ids.connection, "Связь потеряна", "Датчик не в сети", "state", 'to: ["off", "unavailable"]'],
     battery: [data.ids.battery, "Низкий заряд", "Заряд батареи ниже 20%", "numeric_state", "below: 20"],
   };
+  if (Object.hasOwn(LIMITS, trigger)) {
+    details[trigger] = [data.metric.id, LIMITS[trigger].label, thresholdMessage(trigger, sensor, data.metric),
+      "numeric_state", `${trigger === "low" ? "below" : "above"}: ${sensor[`${trigger}_threshold`]}`];
+  }
   const [entityId, title, message, type, condition] = details[trigger];
   return [
     `alias: ${quote(`${title} · ${data.name}`)}`,
@@ -262,6 +346,7 @@ const CARD_STYLE = `
 :host { display:block; color:var(--primary-text-color); }
 ha-card { overflow:hidden; }
 header { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:18px 18px 14px; }
+.header-status { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:4px 8px; }
 h2 { font-size:19px; font-weight:650; margin:0; overflow-wrap:anywhere; }
 .badge { display:inline-flex; gap:5px; align-items:center; font-size:12px; color:var(--secondary-text-color); }
 .badge ha-icon { --mdc-icon-size:17px; }
@@ -303,6 +388,8 @@ h2 { font-size:19px; font-weight:650; margin:0; overflow-wrap:anywhere; }
 .icon-button:hover,.icon-button:focus-visible { background:var(--secondary-background-color,#f1f4f7); }
 .alert { grid-column:2/-1; display:flex; align-items:center; gap:7px; color:var(--error-color,#c33545); font-size:13px; font-weight:650; }
 .alert ha-icon { --mdc-icon-size:17px; flex:none; animation:blink 1s alternate infinite; }
+.threshold-alert { color:var(--error-color,#c33545); background:var(--secondary-background-color,#f1f4f7); padding:6px 9px; border-radius:6px; }
+.threshold-alert ha-icon { animation:none; }
 @keyframes blink { to { opacity:.35; } }
 @media (prefers-reduced-motion:reduce) { .alert ha-icon { animation:none; } }
 .empty { margin:0; padding:10px 18px 20px; color:var(--secondary-text-color); }
@@ -324,10 +411,12 @@ class EspReceiverCard extends HTMLElement {
     this.card = element("ha-card");
     this.dialog = element("dialog");
     this.history = new Map();
+    this.thresholdStates = new Map();
     root.append(style, this.card, this.dialog);
   }
 
   connectedCallback() {
+    this.render();
     this.loadHistory();
     this.historyTimer = setInterval(() => this.loadHistory(), HISTORY_REFRESH);
   }
@@ -335,6 +424,7 @@ class EspReceiverCard extends HTMLElement {
   disconnectedCallback() {
     clearInterval(this.historyTimer);
     this.historyRequest = undefined;
+    this.closeAudio();
   }
 
   static getConfigElement() {
@@ -359,6 +449,62 @@ class EspReceiverCard extends HTMLElement {
     this._hass = value;
     this.render();
     this.loadHistory();
+  }
+
+  closeAudio() {
+    const context = this.audio;
+    this.audio = undefined;
+    this.lastView = undefined;
+    context?.close().catch(() => {});
+  }
+
+  async toggleSound() {
+    this.audioError = "";
+    if (this.audio) {
+      this.closeAudio();
+      this.render();
+      return;
+    }
+    if (this.audioStarting) return;
+    this.audioStarting = true;
+    try {
+      const context = await openAudio();
+      if (!this.isConnected) {
+        await context.close();
+        return;
+      }
+      this.audio = context;
+      this.audioUntil = 0;
+      this.thresholdStates.clear();
+    } catch {
+      this.audioError = "Не удалось включить звук в браузере.";
+    } finally {
+      this.audioStarting = false;
+      this.lastView = undefined;
+      this.render();
+    }
+  }
+
+  updateThresholdSounds(sensors, readings) {
+    if (this.audio?.state !== "running" || !this.isConnected) return;
+    const next = new Map();
+    const sounds = new Set();
+    sensors.forEach((sensor, index) => {
+      if (sensor.low_threshold === undefined && sensor.high_threshold === undefined) return;
+      const data = readings[index];
+      if (data.metric.binary) return;
+      const current = thresholdState(sensor, data);
+      const key = JSON.stringify([data.metric.id, sensor.low_threshold, sensor.high_threshold]);
+      const previous = this.thresholdStates.get(sensor.id);
+      const oldState = previous?.key === key ? previous.state : undefined;
+      if (Object.hasOwn(LIMITS, current) && current !== oldState) sounds.add(soundFor(sensor, current));
+      next.set(sensor.id, { key, state: current ?? oldState });
+    });
+    this.thresholdStates = next;
+    for (const sound of sounds) {
+      if (sound === "silent") continue;
+      this.audioUntil = playAlertSound(this.audio, sound, Math.max(this.audio.currentTime + 0.025, this.audioUntil));
+    }
   }
 
   getCardSize() {
@@ -411,8 +557,14 @@ class EspReceiverCard extends HTMLElement {
     body.append(element("h2", `Автоматизация · ${data.name}`));
     const select = element("select");
     select.setAttribute("aria-label", "Событие автоматизации");
-    for (const [value, label] of [["water", "Обнаружена вода"], ["connection", "Датчик не в сети"], ["battery", "Заряд ниже 20%"]]) {
-      if (!data.ids[value]) continue;
+    const events = [["water", "Обнаружена вода"], ["connection", "Датчик не в сети"], ["battery", "Заряд ниже 20%"]]
+      .filter(([value]) => data.ids[value]);
+    if (data.metric.id && !data.metric.binary) {
+      for (const [side, limit] of Object.entries(LIMITS)) {
+        if (sensor[`${side}_threshold`] !== undefined) events.push([side, limit.label]);
+      }
+    }
+    for (const [value, label] of events) {
       const option = element("option", label);
       option.value = value;
       select.append(option);
@@ -421,7 +573,7 @@ class EspReceiverCard extends HTMLElement {
     const output = element("textarea");
     output.readOnly = true;
     output.setAttribute("aria-label", "YAML автоматизации");
-    const update = () => { output.value = automationYaml(select.value, data, sensor.alert_text); };
+    const update = () => { output.value = automationYaml(select.value, data, sensor); };
     select.addEventListener("change", update);
     update();
     const actions = element("div", "", "actions");
@@ -457,17 +609,32 @@ class EspReceiverCard extends HTMLElement {
     const gatewayEntity = this.config.gateway_entity || (gateway && `binary_sensor.esp_receiver_${gateway}_gateway`);
     const gatewayState = states[gatewayEntity]?.state;
     const readings = sensors.map(sensor => readSensor(this.config, sensor, this._hass));
+    this.updateThresholdSounds(sensors, readings);
     const signature = JSON.stringify([gatewayState, readings]);
     if (this.lastView === signature) return;
     this.lastView = signature;
     const header = element("header");
     header.append(element("h2", this.config.title || DEFAULT_TITLE));
+    const headerStatus = element("div", "", "header-status");
     if (gatewayEntity) {
       const state = gatewayState === "on" ? "online" : ["off", "unavailable"].includes(gatewayState) ? "offline" : "";
       const badge = element("span", state === "online" ? "Шлюз в сети" : state === "offline" ? "Шлюз не в сети" : "Шлюз · нет данных", `badge ${state}`);
       badge.prepend(icon("mdi:access-point"));
-      header.append(badge);
+      headerStatus.append(badge);
     }
+    const hasSound = sensors.some((sensor, i) => !readings[i].metric.binary &&
+      Object.keys(LIMITS).some(side => sensor[`${side}_threshold`] !== undefined && soundFor(sensor, side) !== "silent"));
+    if (hasSound || this.audio) {
+      const active = Boolean(this.audio);
+      const sound = iconButton(active ? "mdi:volume-high" : "mdi:volume-off",
+        active ? "Выключить звук оповещений" : "Включить звук оповещений",
+        () => this.toggleSound());
+      sound.setAttribute("aria-pressed", String(active));
+      sound.classList.add("threshold-sound-toggle");
+      headerStatus.append(sound);
+    }
+    if (this.audioError) headerStatus.append(element("span", this.audioError, "badge critical"));
+    header.append(headerStatus);
     const rows = element("ul", "", "rows");
     sensors.forEach((sensor, index) => rows.append(this.sensorRow(sensor, readings[index])));
     this.card.replaceChildren(header, sensors.length ? rows : element("p", "Добавьте датчики в настройках карточки.", "empty"));
@@ -501,7 +668,7 @@ class EspReceiverCard extends HTMLElement {
     battery.prepend(icon(batteryIcon(charge)));
     metrics.append(link, battery);
     const automation = iconButton("mdi:robot-outline", `Автоматизация · ${data.name}`, () => this.showAutomation(sensor, data));
-    automation.disabled = !Object.values(data.ids).some(Boolean);
+    automation.disabled = !data.metric.id && !Object.values(data.ids).some(Boolean);
     row.append(mark, title, metrics, automation);
     const reading = element("div", "", "reading");
     const value = element("div", "", "reading-value");
@@ -513,6 +680,12 @@ class EspReceiverCard extends HTMLElement {
     const visual = metricVisual(view, metric, this.history.get(`${hours}/${metric.id}`), hours);
     if (visual) reading.append(visual);
     row.append(reading);
+    const exceeded = thresholdState(sensor, data);
+    if (Object.hasOwn(LIMITS, exceeded)) {
+      const alert = element("div", thresholdMessage(exceeded, sensor, metric), "alert threshold-alert");
+      alert.prepend(icon(LIMITS[exceeded].icon));
+      row.append(alert);
+    }
     if (data.water === "on" && data.connection !== "offline") {
       const alert = element("div", sensor.alert_text || DEFAULT_ALERT, "alert");
       alert.prepend(icon("mdi:water-alert"));
@@ -529,6 +702,9 @@ input,select { display:block; box-sizing:border-box; width:100%; margin-top:4px;
 input[type=color] { height:36px; padding:3px; }
 .editor-grid { display:grid; gap:0 10px; grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr)); }
 .icon-field { display:flex; align-items:flex-end; gap:8px; }.icon-field label { flex:1; }.icon-field ha-icon { margin-bottom:13px; }
+fieldset { margin:12px 0; padding:4px 10px 10px; border:1px solid var(--divider-color,#d4d9da); border-radius:7px; }
+legend { padding:0 5px; font-weight:600; }
+.sound-picker { display:flex; gap:6px; align-items:flex-end; }.sound-picker label { flex:1; }.sound-picker button { margin-bottom:8px; }
 details { margin-top:8px; padding:9px; border:1px solid var(--divider-color,#d4d9da); border-radius:7px; }
 summary { cursor:pointer; font-weight:600; }
 .controls { display:flex; gap:8px; align-items:flex-end; flex-wrap:wrap; margin-top:8px; }
@@ -596,6 +772,61 @@ class EspReceiverCardEditor extends HTMLElement {
     }
   }
 
+  disconnectedCallback() {
+    this.previewAudio?.close().catch(() => {});
+    this.previewAudio = undefined;
+  }
+
+  async previewSound(sound, status) {
+    if (sound === "silent") return;
+    this.previewAudio?.close().catch(() => {});
+    this.previewAudio = undefined;
+    try {
+      const context = await openAudio();
+      if (!this.isConnected) {
+        await context.close();
+        return;
+      }
+      this.previewAudio = context;
+      const end = playAlertSound(context, sound);
+      status.textContent = ALERT_SOUNDS[sound].label;
+      setTimeout(() => {
+        if (this.previewAudio !== context) return;
+        this.previewAudio = undefined;
+        context.close().catch(() => {});
+      }, 1000 * (end - context.currentTime) + 100);
+    } catch {
+      status.textContent = "Не удалось воспроизвести звук.";
+    }
+  }
+
+  thresholdEditor(sensor, set) {
+    const fields = element("fieldset");
+    fields.append(element("legend", "Пороги и звук"));
+    const grid = element("div", "", "editor-grid");
+    const status = element("p", "", "hint");
+    status.setAttribute("role", "status");
+    for (const [side, limit] of Object.entries(LIMITS)) {
+      const group = element("div");
+      const key = `${side}_threshold`;
+      const threshold = inputField(limit.label, sensor[key], "Выключен", value => set(key, value));
+      threshold.input.type = "number";
+      threshold.input.step = "any";
+      const sound = selectField("Звук", soundFor(sensor, side),
+        Object.entries(ALERT_SOUNDS).map(([id, item]) => [id, item.label]), value => set(`${side}_sound`, value));
+      const trySound = element("button", "Прослушать");
+      trySound.type = "button";
+      trySound.disabled = sound.select.value === "silent";
+      trySound.addEventListener("click", () => this.previewSound(sound.select.value, status));
+      const picker = element("div", "", "sound-picker");
+      picker.append(sound.wrapper, trySound);
+      group.append(threshold.wrapper, picker);
+      grid.append(group);
+    }
+    fields.append(grid, element("p", "Пороги относятся к числовому показателю. Пустое поле выключает порог.", "hint"), status);
+    return fields;
+  }
+
   update(patch) {
     try {
       this.config = normalizeConfig({ ...this.config, ...patch });
@@ -645,6 +876,8 @@ class EspReceiverCardEditor extends HTMLElement {
       if (sensor.metric === "entity") {
         details.append(inputField("Сущность показателя", sensor.metric_entity, "sensor.water_level", value => set("metric_entity", value)).wrapper);
       }
+      const measured = readSensor(this.config, sensor, this._hass).metric;
+      if (!measured.binary || !sensor.metric || sensor.metric === "auto") details.append(this.thresholdEditor(sensor, set));
       if (sensor.presentation && sensor.presentation !== "number") {
         const bounds = element("div", "", "editor-grid");
         const metric = readSensor(this.config, sensor, this._hass).metric;
