@@ -3,7 +3,7 @@ const MAX_SENSORS = 32;
 const DEFAULT_ALERT = "Обнаружена вода";
 const HA_AUTOMATIONS = "/config/automation/dashboard";
 const DEFAULT_TITLE = "Датчики воды";
-const RADIO_ENTITY = /^(?:binary_sensor|sensor)\.esp_receiver_([a-f0-9]{1,6})_(\d{1,3})_(?:water|connection|battery|temperature|humidity)$/;
+const RADIO_ENTITY = /^(?:binary_sensor|sensor)\.esp_receiver_([a-f0-9]{1,6})_(\d{1,3})_(?:water|connection|battery|temperature|humidity|status)$/;
 const GATEWAY_ENTITY = /^binary_sensor\.esp_receiver_([a-f0-9]{1,6})_gateway$/;
 const VIEWS = { number: "Крупное значение", bar: "Шкала", graph: "График", gauge: "Спидометр", level: "Вертикальный уровень" };
 const METRICS = { auto: "Автоматически", water: "Вода", temperature: "Температура", humidity: "Влажность", battery: "Заряд батареи", entity: "Другая сущность HA" };
@@ -108,6 +108,7 @@ function entityIds(gatewayId, sensor) {
     battery: sensor.battery_entity || (base && `sensor.${base}_battery`),
     temperature: sensor.temperature_entity || (base && `sensor.${base}_temperature`),
     humidity: sensor.humidity_entity || (base && `sensor.${base}_humidity`),
+    status: sensor.status_entity || (base && `sensor.${base}_status`),
   };
 }
 
@@ -126,18 +127,26 @@ function readSensor(config, sensor, hass) {
   }
   const water = states[ids.water];
   const connection = states[ids.connection]?.state;
+  const gatewayId = config.gateway_entity || (config.gateway_id && `binary_sensor.esp_receiver_${config.gateway_id}_gateway`);
+  const gatewayOffline = ["off", "unavailable"].includes(states[gatewayId]?.state);
+  const health = gatewayOffline ? "gateway_offline" : states[ids.status]?.state;
   const battery = states[ids.battery]?.state;
   const percent = battery === undefined || battery === "" ? NaN : Number(battery);
   const result = {
     ids,
+    health,
     name: sensor.name || water?.attributes?.friendly_name?.replace(/ Water$/, "") ||
       states[ids.temperature]?.attributes?.friendly_name?.replace(/ Temperature$/, "") || `Датчик №${sensor.id}`,
-    connection: connection === "on" ? "online" :
+    connection: gatewayOffline ? "offline" : connection === "on" ? "online" :
       ["off", "unavailable"].includes(connection) ? "offline" : "unknown",
     water: ["on", "off"].includes(water?.state) ? water.state : "unknown",
     battery: Number.isFinite(percent) && percent >= 0 && percent <= 100 ? Math.round(percent) : undefined,
   };
   result.metric = readMetric(sensor, ids, states);
+  const { key: selection, id: metricId } = result.metric;
+  const key = selection !== "entity" ? selection : ["temperature", "humidity", "battery", "water"].find(type => metricId && metricId === ids[type]);
+  result.metric.stale = Boolean(key) && (result.connection === "offline" ||
+    (["temperature", "humidity"].includes(key) && ["waiting", "no_reading", "sensor_not_responding", "radio_offline"].includes(health)));
   return result;
 }
 
@@ -178,7 +187,7 @@ function batteryIcon(percent) {
 
 function thresholdState(sensor, data) {
   const { metric, connection } = data;
-  if (metric.binary || metric.value === undefined || (connection === "offline" && metric.key !== "entity")) return undefined;
+  if (metric.binary || metric.value === undefined || metric.stale || (connection === "offline" && metric.key !== "entity")) return undefined;
   if (sensor.low_threshold !== undefined && metric.value < sensor.low_threshold) return "low";
   if (sensor.high_threshold !== undefined && metric.value > sensor.high_threshold) return "high";
   return "normal";
@@ -651,6 +660,14 @@ class EspReceiverCard extends HTMLElement {
     const metricIcon = { temperature: "mdi:thermometer", humidity: "mdi:water-percent", battery: "mdi:battery" }[metric.key];
     mark.append(icon(sensor.icon || metricIcon || "mdi:water-outline"));
     const title = element("div", data.name, "name");
+    const healthLabel = {
+      gateway_offline: "Шлюз не в сети",
+      waiting: "Ожидаем показания",
+      no_reading: "Нет свежих показаний",
+      sensor_not_responding: "Датчик DHT не отвечает",
+      radio_unknown: "Связь неизвестна",
+    }[data.health];
+    if (healthLabel) title.append(element("span", healthLabel, "water"));
     if (metric.id !== data.ids.water && data.water !== "unknown") {
       title.append(element("span", data.water === "on" ? "Вода" : "Сухо", "water"));
     }
@@ -675,6 +692,7 @@ class EspReceiverCard extends HTMLElement {
     value.append(element("span", metric.text, "reading-number"));
     if (metric.unit && metric.value !== undefined) value.append(element("span", metric.unit, "reading-unit"));
     reading.append(element("div", metric.label, "reading-label"), value);
+    if (metric.stale && metric.value !== undefined) reading.append(element("div", "Последнее показание", "visual-note"));
     const hours = historyHours(sensor);
     const view = Object.hasOwn(VIEWS, sensor.presentation) ? sensor.presentation : "number";
     const visual = metricVisual(view, metric, this.history.get(`${hours}/${metric.id}`), hours);
@@ -904,6 +922,7 @@ class EspReceiverCardEditor extends HTMLElement {
         ["battery_entity", "Сущность заряда (при необходимости)", ids.battery],
         ["temperature_entity", "Сущность температуры (при необходимости)", ids.temperature],
         ["humidity_entity", "Сущность влажности (при необходимости)", ids.humidity],
+        ["status_entity", "Сущность статуса (при необходимости)", ids.status],
       ]) {
         const field = inputField(label, sensor[key], placeholder, value => set(key, value));
         details.append(field.wrapper);

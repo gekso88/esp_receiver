@@ -12,6 +12,7 @@ h1{font-size:28px;margin:0}h2{font-size:20px;margin:0 0 18px}p{line-height:1.5}.
 .pill{border-radius:30px;padding:9px 14px;background:#e9eff1;color:#4d6874;font-size:13px}.pill.ok{background:#ddf5ea;color:#167a56}.pill.bad{background:#fff0dc;color:#9e6314}
 .sensor-list{list-style:none;margin:0;padding:0}.row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:12px;border-top:1px solid #e6edef;padding:14px 0}.row:first-child{border-top:0}
 .sensor-title{font-weight:700;font-size:17px;overflow-wrap:anywhere}.sensor-indicators{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px 12px}.sensor-status{display:flex;align-items:center;gap:6px;font-size:13px;color:#536d78}.sensor-status::before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor}.sensor-status.online{color:#176849}.sensor-status.offline{color:#a71828;font-weight:700}
+.sensor-meta,.sensor-last{font-size:13px;font-weight:400;color:#607985;margin-top:4px}
 .battery{display:inline-flex;align-items:center;gap:7px;min-width:68px;color:#176849;font-size:13px;font-weight:700}.battery.low{color:#805600}.battery.critical{color:#a71828}.battery.unknown{color:#536d78}
 .battery-case{position:relative;display:block;width:24px;height:13px;padding:2px;border:1.5px solid currentColor;border-radius:3px}.battery-case::after{content:"";position:absolute;right:-4px;top:3px;width:2px;height:4px;background:currentColor;border-radius:1px}
 .battery-fill{display:block;width:var(--charge);height:100%;border-radius:1px;background:currentColor}
@@ -35,7 +36,7 @@ button{border:0;border-radius:9px;padding:12px 18px;background:#087db3;color:whi
 </div></template>
 <div class="grid">
  <section class="card"><div class="label">Wi-Fi</div><div id="wifi" class="value">—</div><div id="wifi-detail" class="detail">—</div></section>
- <section class="card"><div class="label">Радиоканал · D5</div><div id="radio" class="value">—</div><div id="radio-detail" class="detail">Protocol 1 · 350 мкс · 24 бита</div></section>
+ <section class="card"><div class="label">Радиоканал · D5</div><div id="radio" class="value">Лимит датчиков: 20 шт.</div></section>
  <section class="card"><div class="label">MQTT</div><div id="mqtt" class="value">—</div><div id="mqtt-detail" class="detail">—</div></section>
 </div>
 <section class="card"><h2>Датчики</h2><p id="sensors-empty" class="note">Ожидаем данные…</p><ul id="sensors" class="sensor-list"></ul></section>
@@ -88,9 +89,28 @@ function sensorRow(s, storageReady) {
  name.className='sensor-title';
  name.textContent=sensorName(s);
  name.title='ID '+s.id;
+ const metadata=document.createElement('div');
+ metadata.className='sensor-meta';
+ metadata.textContent='ID: '+s.id+' · Имя MQTT: '+(s.name||'sensor_'+s.id);
+ name.append(metadata);
+ const lastPacket=document.createElement('div');
+ lastPacket.className='sensor-last';
+ lastPacket.textContent='Последний пакет: '+age(s.age_ms);
+ name.append(lastPacket);
  const status=document.createElement('div');
  status.className='sensor-status';
- if(s.online===true) {
+ const healthLabel = {
+  waiting:'Ожидаем показания',
+  radio_offline:'Не в сети',
+  radio_unknown:'Связь неизвестна',
+  no_reading:'Радио в сети · Нет свежих показаний',
+  sensor_not_responding:'Радио в сети · Датчик DHT не отвечает',
+  gateway_offline:'Связь со шлюзом потеряна'
+ }[s.sensor_status];
+ if(healthLabel) {
+  status.textContent=healthLabel;
+  if(!['waiting','radio_unknown'].includes(s.sensor_status)) status.classList.add('offline');
+ } else if(s.online===true) {
   status.classList.add('online');
   status.textContent='В сети';
  } else if(s.legacy) {
@@ -100,7 +120,9 @@ function sensorRow(s, storageReady) {
   status.textContent='Не в сети';
  }
  status.title='Последний пакет: '+age(s.age_ms)+(s.legacy?' · Старый формат передаёт только при обнаружении воды':'');
- if(s.online===true) status.title+=s.water?' · Обнаружена вода':' · Сухо';
+ if(s.readings_fresh===true) status.title+=s.type==='climate'
+  ? ' · '+(s.temperature_c??'—')+' °C, '+(s.humidity_percent??'—')+' %'
+    : (s.water?' · Обнаружена вода':' · Сухо');
  const battery=document.createElement('span');
  const charge=s.battery_percent;
  const known=Number.isFinite(charge)&&charge>=0;
@@ -129,8 +151,19 @@ function sensorRow(s, storageReady) {
  const indicators=document.createElement('div');
  indicators.className='sensor-indicators';
  indicators.append(status,battery);
+ if(s.type==='climate') {
+  const readings=document.createElement('span');
+  readings.textContent=Number.isFinite(s.temperature_c)&&Number.isFinite(s.humidity_percent)
+   ? (s.readings_fresh===false?'Последние: ':'')+s.temperature_c.toFixed(1)+' °C · '+s.humidity_percent.toFixed(1)+' %'
+   : 'Показания недоступны';
+  indicators.append(readings);
+ } else if(s.readings_fresh===false && typeof s.water==='boolean') {
+  const last=document.createElement('span');
+  last.textContent='Последнее: '+(s.water?'вода':'сухо');
+  indicators.append(last);
+ }
  row.append(name,indicators,edit);
- if(s.online===true&&s.water===true) {
+ if(s.type!=='climate'&&s.online===true&&s.water===true&&s.readings_fresh!==false) {
   const alert=$('water-alert-template').content.firstElementChild.cloneNode(true);
   alert.querySelector('strong').textContent=s.alert_text||'Обнаружена вода';
   row.append(alert);
@@ -167,7 +200,7 @@ $('sensor-form').addEventListener('submit',async event=>{
 function render(data){
  $('overall').className='pill '+(data.wifi_connected?'ok':'bad');text('overall',data.wifi_connected?'Устройство в сети':'Нет Wi-Fi');
  text('wifi',data.wifi_connected?'Подключено':'Нет подключения');text('wifi-detail',(data.wifi_ssid||'Нет сети')+' · '+data.wifi_ip+(data.wifi_connected?' · '+data.wifi_rssi+' dBm':''));
- text('radio',data.valid_frames?'Принято '+data.valid_frames:'Ожидаем сигнал');text('radio-detail','Последний пакет: '+age(data.last_packet_age_ms)+' · Ошибочных: '+data.invalid_frames+' · Изменений D5: '+data.radio_sample_changes+' · Лимит датчиков: 32'+(data.ignored_sensors?' · Не учтено: '+data.ignored_sensors:''));
+ text('radio','Лимит датчиков: '+data.sensor_limit+' шт.');
  text('mqtt',!data.mqtt_enabled?'Выключен':data.mqtt_connected?'Подключён':'Нет связи');text('mqtt-detail','Отправлено: '+data.published_events+' · Ошибок: '+data.publish_failures+(data.mqtt_last_error?' · Код: '+data.mqtt_last_error:''));
  text('device-detail','Работа: '+Math.floor(data.uptime_ms/60000)+' мин · Свободная память: '+data.free_heap+' байт · Настройки: '+(data.storage_ready?'доступны':'ошибка памяти'));
  $('sensors-empty').hidden=data.sensors.length>0;
@@ -177,7 +210,21 @@ function render(data){
  list.replaceChildren(...data.sensors.map(s=>sensorRow(s,data.storage_ready)));
  if(focused) $(focused)?.focus({preventScroll:true});
 }
-async function refresh(){try{render(await api('/api/status'))}catch(e){$('overall').className='pill bad';text('overall','Нет связи с приёмником');text('wifi', 'Нет данных');text('mqtt','Нет данных')}}
+let lastStatus;
+async function refresh(){
+ try{
+  lastStatus=await api('/api/status');
+  render(lastStatus);
+ }catch(e){
+  if(lastStatus)render({...lastStatus,storage_ready:false,sensors:lastStatus.sensors.map(sensor=>({
+   ...sensor,online:false,readings_fresh:false,sensor_status:'gateway_offline'
+  }))});
+  $('overall').className='pill bad';
+  text('overall','Нет связи со шлюзом · 00');
+  text('wifi','Нет данных');
+  text('mqtt','Нет данных');
+ }
+}
 async function loadSettings(){try{const s=await api('/api/settings');$('mqtt-enabled').checked=s.mqtt_enabled;$('mqtt-host').value=s.mqtt_host||'';$('mqtt-port').value=s.mqtt_port||1883;$('mqtt-user').value=s.mqtt_user||'';text('topic',s.mqtt_topic);$('mqtt-password').placeholder=s.mqtt_password_set?'Пароль сохранён · пусто — оставить':'Пароль не задан'}catch(e){text('save-message',e.message)}}
 $('settings-form').addEventListener('submit',async e=>{e.preventDefault();const host=$('mqtt-host').value.trim(),port=Number($('mqtt-port').value),enabled=$('mqtt-enabled').checked;if(!Number.isInteger(port)||port<1||port>65535||(enabled&&!host)){text('save-message','Проверьте адрес и порт брокера');return}const body={mqtt_enabled:enabled,mqtt_host:host,mqtt_port:port,mqtt_user:$('mqtt-user').value};if($('clear-password').checked)body.mqtt_password='';else if($('mqtt-password').value)body.mqtt_password=$('mqtt-password').value;try{await post('/api/settings',body);$('mqtt-password').value='';$('clear-password').checked=false;text('save-message','Настройки сохранены');await loadSettings();await refresh()}catch(err){text('save-message',err.message)}});
 $('wifi-reset').addEventListener('click',async()=>{if(!confirm('Удалить сохранённый Wi-Fi и открыть портал настройки?'))return;try{await api('/api/wifi/reset',{method:'POST'});text('wifi-message','Подключитесь к Wemos-Receiver и откройте 192.168.4.1')}catch(e){text('wifi-message',e.message)}});

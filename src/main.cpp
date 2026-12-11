@@ -11,11 +11,17 @@
 
 // SYN480R DATA -> D5 (GPIO14); optional Wi-Fi reset button D7 -> GND.
 constexpr uint8_t RADIO_PIN = 14, WIFI_BUTTON_PIN = 13;
+// Keep 32 EEPROM slots so existing saved settings remain readable.
 constexpr size_t MAX_SENSORS = 32;
+constexpr size_t SENSOR_LIMIT = 20;
 constexpr size_t SENSOR_NAME_SIZE = 25;
 constexpr unsigned long RADIO_BURST_MS = 1500, WIFI_PORTAL_AFTER_MS = 30000;
 constexpr unsigned long SENSOR_OFFLINE_MS = 30000;
+constexpr unsigned long CLIMATE_OFFLINE_MS = 180000;
+constexpr unsigned long CLIMATE_READING_TIMEOUT_MS = 75000;
 constexpr unsigned HA_STATE_EXPIRY_SECONDS = 60;
+constexpr const char *GATEWAY_OFFLINE = "00";
+enum class SensorHealth : uint8_t { Waiting, Ok, RadioOffline, RadioUnknown, NoReading, SensorNotResponding };
 struct SensorLabels {
   char displayName[37] = {};
   char alertText[53] = {};
@@ -25,10 +31,19 @@ struct Sensor {
   char name[SENSOR_NAME_SIZE] = {};
   SensorLabels labels;
   bool enabled = true, pending = false, online = false, water = false, legacy = false;
+  bool climate = false, hasReading = false, dhtFailed = false;
+  bool statusPending = false, climateReadingPending = false;
+  uint8_t climateParts = 0;
+  int16_t temperature10 = 0;
+  int16_t stagedTemperature10 = 0;
+  uint16_t humidity10 = 0;
+  uint16_t stagedHumidity10 = 0;
   bool configured = false;
   bool discoveryPending = false;
   uint16_t batteryMv = 0;
   unsigned long lastSeen = 0;
+  unsigned long firstSeen = 0, lastReading = 0;
+  SensorHealth health = SensorHealth::Waiting;
   uint32_t bursts = 0, frames = 0;
 };
 Sensor sensors[MAX_SENSORS];
@@ -52,12 +67,81 @@ uint32_t publishedEvents = 0, publishFailures = 0;
 int lastMqttError = 0;
 String mqttBase;
 
+const char *healthName(SensorHealth health) {
+  switch (health) {
+    case SensorHealth::Ok: return "ok";
+    case SensorHealth::RadioOffline: return "radio_offline";
+    case SensorHealth::RadioUnknown: return "radio_unknown";
+    case SensorHealth::NoReading: return "no_reading";
+    case SensorHealth::SensorNotResponding: return "sensor_not_responding";
+    default: return "waiting";
+  }
+}
+
+const char *healthCode(SensorHealth health) {
+  switch (health) {
+    case SensorHealth::RadioOffline: return "00";
+    case SensorHealth::Ok: return "01";
+    case SensorHealth::SensorNotResponding: return "02";
+    case SensorHealth::NoReading: return "03";
+    case SensorHealth::RadioUnknown: return "04";
+    default: return "05";
+  }
+}
+
+void updateHealth(Sensor &sensor, unsigned long now) {
+  SensorHealth next = SensorHealth::Waiting;
+  if (sensor.frames && !sensor.online) {
+    next = sensor.legacy ? SensorHealth::RadioUnknown : SensorHealth::RadioOffline;
+  } else if (sensor.online) {
+    if (sensor.climate && sensor.dhtFailed) next = SensorHealth::SensorNotResponding;
+    else if (sensor.hasReading && (!sensor.climate || now - sensor.lastReading <= CLIMATE_READING_TIMEOUT_MS))
+      next = SensorHealth::Ok;
+    else if (sensor.climate && now - (sensor.hasReading ? sensor.lastReading : sensor.firstSeen) > CLIMATE_READING_TIMEOUT_MS)
+      next = SensorHealth::NoReading;
+  }
+  if (sensor.health == next) return;
+  sensor.health = next;
+  if (sensor.enabled) sensor.statusPending = sensor.pending = true;
+}
+
+void fillSensorHealth(JsonObject item, const Sensor &sensor, unsigned long now) {
+  if (sensor.legacy && !sensor.online) item["online"] = nullptr;
+  else item["online"] = sensor.online;
+  item["sensor_status"] = healthName(sensor.health);
+  item["status_code"] = healthCode(sensor.health);
+  item["readings_fresh"] = sensor.health == SensorHealth::Ok;
+  if (sensor.hasReading) item["reading_age_ms"] = now - sensor.lastReading;
+  else item["reading_age_ms"] = nullptr;
+}
+
+void fillLastReadings(JsonObject item, const Sensor &sensor) {
+  if (sensor.hasReading && !sensor.climate) item["water"] = sensor.water;
+  else item["water"] = nullptr;
+  if (sensor.hasReading && sensor.climate) {
+    item["temperature_c"] = sensor.temperature10 / 10.0f;
+    item["humidity_percent"] = sensor.humidity10 / 10.0f;
+  } else {
+    item["temperature_c"] = nullptr;
+    item["humidity_percent"] = nullptr;
+  }
+}
+
 // Shared over-the-air format with water_lake_sens: 3 marker bits, 8 ID bits,
 // 8 battery units (20 mV), 1 water bit and a CRC-4 of the upper 20 bits.
 uint8_t packetCrc(uint32_t body) {
   uint8_t crc = 0;
   for (int8_t bit = 19; bit >= 0; --bit) {
     const bool feedback = ((crc >> 3) & 1) ^ ((body >> bit) & 1);
+    crc = ((crc << 1) & 0x0f) ^ (feedback ? 0x03 : 0);
+  }
+  return crc;
+}
+
+uint8_t climateCrc(uint32_t body) {
+  uint8_t crc = 0;
+  for (int8_t bit = 27; bit >= 0; --bit) {
+    const bool feedback = ((crc >> 3) ^ (body >> bit)) & 1;
     crc = ((crc << 1) & 0x0f) ^ (feedback ? 0x03 : 0);
   }
   return crc;
@@ -149,7 +233,7 @@ template <size_t N> bool copyText(char (&out)[N], const char *in) {
 }
 
 Sensor *loadStoredSensor(uint8_t id, bool enabled, const char *name = "") {
-  if (!id || sensorCount == MAX_SENSORS || findSensor(id)) return nullptr;
+  if (!id || sensorCount == SENSOR_LIMIT || findSensor(id)) return nullptr;
   Sensor &sensor = sensors[sensorCount++];
   sensor.id = id;
   sensor.enabled = enabled;
@@ -226,7 +310,10 @@ void sendError(int status, const char *message) {
 }
 void sendStatus() {
   JsonDocument doc;
+  const unsigned long now = millis();
   const bool wifi = WiFi.status() == WL_CONNECTED;
+  doc["gateway_online"] = true;
+  doc["gateway_status_code"] = "01";
   doc["wifi_connected"] = wifi;
   doc["wifi_ssid"] = wifi ? WiFi.SSID() : "";
   doc["wifi_ip"] = wifi ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
@@ -247,6 +334,7 @@ void sendStatus() {
   doc["valid_frames"] = validFrames;
   doc["invalid_frames"] = invalidFrames;
   doc["ignored_sensors"] = ignoredSensors;
+  doc["sensor_limit"] = SENSOR_LIMIT;
   doc["published_events"] = publishedEvents;
   doc["publish_failures"] = publishFailures;
   doc["last_packet_age_ms"] = lastPacketAt ? long(millis() - lastPacketAt) : -1L;
@@ -264,10 +352,9 @@ void sendStatus() {
     item["bursts"] = s.bursts;
     item["frames"] = s.frames;
     item["pending"] = s.pending;
-    if (s.legacy && !s.online) item["online"] = nullptr;
-    else item["online"] = s.online;
-    if (s.online) item["water"] = s.water;
-    else item["water"] = nullptr;
+    fillSensorHealth(item, s, now);
+    fillLastReadings(item, s);
+    item["type"] = !s.frames ? "unknown" : s.climate ? "climate" : "water";
     item["last_water"] = s.water;
     item["legacy"] = s.legacy;
     item["battery_mv"] = s.batteryMv ? s.batteryMv : 0;
@@ -390,17 +477,79 @@ void updateSensorSettings() {
     return;
   }
   if (mqttChanged) {
-    s->pending = s->enabled;
+    s->pending = s->enabled && s->frames;
+    s->statusPending = s->enabled;
+    s->climateReadingPending = s->enabled && s->climate && s->hasReading;
     s->discoveryPending = true;
   }
   sendStatus();
+}
+void receiveClimate(uint32_t value) {
+  if ((value >> 29) != 6 || climateCrc(value >> 4) != (value & 0x0f)) {
+    ++invalidFrames; return;
+  }
+  const uint8_t id = (value >> 21) & 0xff;
+  const uint8_t kind = (value >> 19) & 3;
+  const uint16_t raw = (value >> 4) & 0x7fff;
+  if (!id) { ++invalidFrames; return; }
+  int16_t temperature = (raw & 0x4000) ? int16_t(raw | 0x8000) : int16_t(raw);
+  if ((kind == 0 && (temperature < -400 || temperature > 800)) ||
+      (kind == 1 && raw > 1000) || (kind == 2 && raw > 255) || (kind == 3 && raw != 1)) {
+    ++invalidFrames; return;
+  }
+  ++validFrames; lastPacketAt = millis();
+  Sensor *s = findSensor(id);
+  if (!s) {
+    if (sensorCount == SENSOR_LIMIT) { ++ignoredSensors; return; }
+    s = &sensors[sensorCount++]; s->id = id;
+    s->discoveryPending = true;
+  }
+  if (s->frames && !s->climate) { ++ignoredSensors; return; }
+  const auto now = millis();
+  const bool firstPacket = !s->frames;
+  const bool wasOnline = s->online;
+  const bool newBurst = firstPacket || now - s->lastSeen > RADIO_BURST_MS;
+  if (firstPacket) s->firstSeen = now;
+  if (newBurst) {
+    ++s->bursts;
+    s->climateParts = 0;
+  }
+  s->climate = true;
+  s->legacy = false;
+  s->online = true;
+  s->lastSeen = now; ++s->frames;
+  const bool completeBefore = s->climateParts == 3;
+  const uint16_t oldBatteryMv = s->batteryMv;
+  if (kind == 0) { s->stagedTemperature10 = temperature; s->climateParts |= 1; }
+  if (kind == 1) { s->stagedHumidity10 = raw; s->climateParts |= 2; }
+  if (kind == 2) s->batteryMv = raw * 20;
+  if (kind == 3) {
+    s->dhtFailed = true;
+    s->climateParts = 0;
+  }
+  if (s->climateParts == 3 && !completeBefore) {
+    s->temperature10 = s->stagedTemperature10;
+    s->humidity10 = s->stagedHumidity10;
+    s->hasReading = true;
+    s->lastReading = now;
+    s->dhtFailed = false;
+    if (s->enabled) s->climateReadingPending = s->statusPending = s->pending = true;
+  }
+  if (s->enabled && newBurst) s->statusPending = true;
+  if (s->enabled && (firstPacket || !wasOnline)) s->pending = true;
+  if (s->enabled && kind == 2 && (newBurst || s->batteryMv != oldBatteryMv))
+    s->statusPending = s->pending = true;
+  updateHealth(*s, now);
+  if (newBurst) Serial.printf("[radio] Climate sensor %u\n", id);
 }
 void receiveRadio() {
   if (!radio.available()) return;
   unsigned long value = radio.getReceivedValue();
   unsigned bits = radio.getReceivedBitlength(), protocol = radio.getReceivedProtocol();
   radio.resetAvailable();
-  if (protocol != 1 || bits != 24) { ++invalidFrames; return; }
+  if (protocol != 1) { ++invalidFrames; return; }
+  if (bits == 32) { receiveClimate(value); return; }
+  if (bits != 24) { ++invalidFrames; return; }
   const bool newFormat = (value >> 21) == 5;
   const bool legacy = !newFormat && (value >> 9) == 0 && (value & 1UL);
   if (!newFormat && !legacy) { ++invalidFrames; return; }
@@ -414,19 +563,23 @@ void receiveRadio() {
   ++validFrames; lastPacketAt = millis();
   Sensor *s = findSensor(id);
   if (!s) {
-    if (sensorCount == MAX_SENSORS) { ++ignoredSensors; return; }
+    if (sensorCount == SENSOR_LIMIT) { ++ignoredSensors; return; }
     s = &sensors[sensorCount++]; s->id = id;
     s->discoveryPending = true;
   }
+  if (s->frames && s->climate) { ++ignoredSensors; return; }
   bool newBurst = !s->frames || millis() - s->lastSeen > RADIO_BURST_MS;
   s->lastSeen = millis(); ++s->frames;
   if (newBurst) {
     ++s->bursts;
     s->online = true;
     s->water = water;
+    s->hasReading = true;
+    s->lastReading = s->lastSeen;
     s->batteryMv = batteryMv;
     s->legacy = legacy;
-    if (s->enabled) s->pending = true;
+    if (s->enabled) s->statusPending = s->pending = true;
+    updateHealth(*s, s->lastSeen);
     Serial.printf("[radio] Sensor %u: %s, battery %u mV%s\n", id,
                   water ? "wet" : "dry", batteryMv, legacy ? " (old format)" : "");
   }
@@ -440,13 +593,14 @@ void sampleRadioPin() {
   }
 }
 void serviceSensorTimeouts() {
+  const auto now = millis();
   for (size_t i = 0; i < sensorCount; ++i) {
     Sensor &s = sensors[i];
-    if (!s.online || millis() - s.lastSeen <= SENSOR_OFFLINE_MS) continue;
-    s.online = false;
-    if (s.enabled) s.pending = true;
-    Serial.printf("[radio] Sensor %u: %s\n", s.id,
-                  s.legacy ? "old-format state unknown" : "offline");
+    const unsigned long timeout = s.climate ? CLIMATE_OFFLINE_MS : SENSOR_OFFLINE_MS;
+    if (s.online && now - s.lastSeen > timeout) s.online = false;
+    const auto previous = s.health;
+    updateHealth(s, now);
+    if (s.health != previous) Serial.printf("[radio] Sensor %u: %s\n", s.id, healthName(s.health));
   }
 }
 String sensorMqttName(const Sensor &sensor) {
@@ -457,7 +611,7 @@ bool publishMqtt(const String &topic, const String &payload) {
   if (mqtt.beginMessage(topic, payload.length(), true, 1) &&
       mqtt.print(payload) == payload.length() && mqtt.endMessage() == 1) return true;
   ++publishFailures;
-  mqtt.stop();
+  transport.stop();
   return false;
 }
 
@@ -465,7 +619,7 @@ bool publishMqttJson(const String &topic, const JsonDocument &doc) {
   String payload;
   if (doc.overflowed() || !payload.reserve(measureJson(doc)) || !serializeJson(doc, payload)) {
     ++publishFailures;
-    mqtt.stop();
+    transport.stop();
     return false;
   }
   return publishMqtt(topic, payload);
@@ -488,7 +642,8 @@ bool publishGatewayDiscovery() {
   doc["device_class"] = "connectivity";
   doc["state_topic"] = mqttBase + "/availability";
   doc["payload_on"] = "online";
-  doc["payload_off"] = "offline";
+  doc["payload_off"] = GATEWAY_OFFLINE;
+  doc["value_template"] = "{{ '00' if value == 'offline' else value }}";
   return publishMqttJson("homeassistant/binary_sensor/" + id + "_gateway/config", doc);
 }
 
@@ -502,28 +657,68 @@ bool publishSensorDiscovery(const Sensor &sensor, const String &stateTopic) {
   JsonObject device = doc["device"].to<JsonObject>();
   device["identifiers"].to<JsonArray>().add(id);
   device["name"] = sensorMqttName(sensor);
-  device["model"] = "Water Lake RF sensor";
+  device["model"] = sensor.climate ? "DHT RF sensor" : "Water Lake RF sensor";
   device["via_device"] = gateway;
   doc["origin"]["name"] = "esp_receiver";
   doc["state_topic"] = stateTopic;
-  doc["availability_topic"] = mqttBase + "/availability";
+  const String prefix = mqttBase + "/sensor/" + String(sensor.id);
+  const String availability = mqttBase + "/availability";
   JsonObject components = doc["components"].to<JsonObject>();
-  JsonObject water = components["water"].to<JsonObject>();
-  water["platform"] = "binary_sensor";
-  water["name"] = "Water";
-  water["unique_id"] = id + "_water";
-  water["default_entity_id"] = "binary_sensor." + id + "_water";
-  water["device_class"] = "moisture";
-  water["value_template"] = "{{ 'ON' if value_json.water == true else 'OFF' if value_json.water == false else 'None' }}";
-  water["expire_after"] = HA_STATE_EXPIRY_SECONDS;
+  if (sensor.climate) {
+    JsonObject temperature = components["temperature"].to<JsonObject>();
+    temperature["platform"] = "sensor";
+    temperature["name"] = "Temperature";
+    temperature["unique_id"] = id + "_temperature";
+    temperature["default_entity_id"] = "sensor." + id + "_temperature";
+    temperature["state_topic"] = prefix + "/last_readings";
+    temperature["device_class"] = "temperature";
+    temperature["unit_of_measurement"] = "°C";
+    temperature["state_class"] = "measurement";
+    temperature["value_template"] = "{{ value_json.temperature_c if value_json.temperature_c is number else 'None' }}";
+    JsonObject humidity = components["humidity"].to<JsonObject>();
+    humidity["platform"] = "sensor";
+    humidity["name"] = "Humidity";
+    humidity["unique_id"] = id + "_humidity";
+    humidity["default_entity_id"] = "sensor." + id + "_humidity";
+    humidity["state_topic"] = prefix + "/last_readings";
+    humidity["device_class"] = "humidity";
+    humidity["unit_of_measurement"] = "%";
+    humidity["state_class"] = "measurement";
+    humidity["value_template"] = "{{ value_json.humidity_percent if value_json.humidity_percent is number else 'None' }}";
+  } else {
+    JsonObject water = components["water"].to<JsonObject>();
+    water["platform"] = "binary_sensor";
+    water["name"] = "Water";
+    water["unique_id"] = id + "_water";
+    water["default_entity_id"] = "binary_sensor." + id + "_water";
+    water["device_class"] = "moisture";
+    water["availability_topic"] = availability;
+    water["payload_not_available"] = GATEWAY_OFFLINE;
+    water["value_template"] = "{{ ('ON' if value_json.water == true else 'OFF') if value_json.readings_fresh and value_json.water is boolean else 'None' }}";
+    water["expire_after"] = HA_STATE_EXPIRY_SECONDS;
+  }
   JsonObject link = components["connection"].to<JsonObject>();
   link["platform"] = "binary_sensor";
   link["name"] = "Radio connection";
   link["unique_id"] = id + "_connection";
   link["default_entity_id"] = "binary_sensor." + id + "_connection";
   link["device_class"] = "connectivity";
+  link["availability_topic"] = availability;
+  link["payload_not_available"] = GATEWAY_OFFLINE;
+  link["state_topic"] = prefix + "/status";
   link["value_template"] = "{{ 'ON' if value_json.online == true else 'OFF' if value_json.online == false else 'None' }}";
-  link["expire_after"] = HA_STATE_EXPIRY_SECONDS;
+  link["expire_after"] = sensor.climate ? 180 : HA_STATE_EXPIRY_SECONDS;
+  JsonObject status = components["status"].to<JsonObject>();
+  status["platform"] = "sensor";
+  status["name"] = "Sensor status";
+  status["unique_id"] = id + "_status";
+  status["default_entity_id"] = "sensor." + id + "_status";
+  status["entity_category"] = "diagnostic";
+  status["availability_topic"] = availability;
+  status["payload_not_available"] = GATEWAY_OFFLINE;
+  status["state_topic"] = prefix + "/status";
+  status["value_template"] = "{{ value_json.sensor_status }}";
+  status["expire_after"] = sensor.climate ? 210 : HA_STATE_EXPIRY_SECONDS;
   JsonObject battery = components["battery"].to<JsonObject>();
   battery["platform"] = "sensor";
   battery["name"] = "Battery";
@@ -536,13 +731,21 @@ bool publishSensorDiscovery(const Sensor &sensor, const String &stateTopic) {
   return publishMqttJson(topic, doc);
 }
 
+void disconnectMqtt() {
+  if (WiFi.status() != WL_CONNECTED) {
+    transport.stop(); // Let the broker publish the will after a connection loss.
+    return;
+  }
+  if (mqtt.connected()) publishMqtt(mqttBase + "/availability", GATEWAY_OFFLINE);
+  mqtt.stop();
+}
+
 void serviceMqtt() {
   if (mqttRestart) {
-    if (mqtt.connected()) publishMqtt(mqttBase + "/availability", "offline");
-    mqtt.stop(); mqttRestart = false; nextMqttAttempt = 0;
+    disconnectMqtt(); mqttRestart = false; nextMqttAttempt = 0;
   }
   if (!mqttEnabled || !mqttHost[0] || WiFi.status() != WL_CONNECTED) {
-    if (mqtt.connected()) mqtt.stop();
+    if (mqtt.connected()) disconnectMqtt();
     return;
   }
   if (!mqtt.connected()) {
@@ -557,33 +760,51 @@ void serviceMqtt() {
     if (!publishGatewayDiscovery() || !publishMqtt(mqttBase + "/availability", "online")) return;
     for (size_t i = 0; i < sensorCount; ++i) {
       sensors[i].discoveryPending = true;
-      sensors[i].pending = sensors[i].enabled;
+      sensors[i].pending = sensors[i].enabled && sensors[i].frames;
+      sensors[i].statusPending = sensors[i].enabled;
+      sensors[i].climateReadingPending = sensors[i].enabled && sensors[i].climate && sensors[i].hasReading;
     }
     Serial.println("[mqtt] Connected");
   }
   mqtt.poll();
   for (size_t i = 0; i < sensorCount; ++i) {
     Sensor &s = sensors[i];
-    if (!s.discoveryPending && (!s.pending || !s.enabled)) continue;
-    const String topic = mqttBase + "/sensor/" + String(s.id) + "/state";
-    if (s.pending && s.enabled) {
+    const bool sendDiscovery = s.discoveryPending && (!s.enabled || s.frames);
+    if (!sendDiscovery && (!s.enabled || !((s.pending && s.frames) || s.statusPending || s.climateReadingPending))) continue;
+    const String prefix = mqttBase + "/sensor/" + String(s.id);
+    const auto now = millis();
+    if (s.enabled && s.statusPending) {
       JsonDocument doc;
+      JsonObject object = doc.to<JsonObject>();
+      object["sensor_id"] = s.id;
+      fillSensorHealth(object, s, now);
+      if (!publishMqttJson(prefix + "/status", doc)) return;
+      s.statusPending = false;
+    }
+    if (s.enabled && s.climateReadingPending) {
+      JsonDocument doc;
+      fillLastReadings(doc.to<JsonObject>(), s);
+      if (!publishMqttJson(prefix + "/last_readings", doc)) return;
+      s.climateReadingPending = false;
+    }
+    if (s.pending && s.enabled && s.frames) {
+      JsonDocument doc;
+      JsonObject object = doc.to<JsonObject>();
       doc["sensor_id"] = s.id;
       doc["sensor_name"] = sensorMqttName(s);
-      if (s.legacy && !s.online) doc["online"] = nullptr;
-      else doc["online"] = s.online;
-      if (s.online) doc["water"] = s.water;
-      else doc["water"] = nullptr;
+      fillSensorHealth(object, s, now);
+      fillLastReadings(object, s);
+      doc["type"] = s.climate ? "climate" : "water";
       doc["battery_mv"] = s.batteryMv;
       doc["battery_percent"] = batteryPercent(s.batteryMv);
       doc["event_count"] = s.bursts;
-      doc["age_ms"] = s.frames ? millis() - s.lastSeen : 0;
-      if (!publishMqttJson(topic, doc)) return;
+      doc["age_ms"] = now - s.lastSeen;
+      if (!publishMqttJson(prefix + "/state", doc)) return;
       s.pending = false;
       ++publishedEvents;
     }
-    if (s.discoveryPending) {
-      if (!publishSensorDiscovery(s, topic)) return;
+    if (sendDiscovery) {
+      if (!publishSensorDiscovery(s, prefix + "/state")) return;
       s.discoveryPending = false;
     }
     break;
@@ -619,7 +840,7 @@ void startWeb() {
 }
 void startPortal() {
   if (webStarted) { server.stop(); webStarted = false; }
-  mqtt.stop();
+  disconnectMqtt();
   wifiManager.startConfigPortal("Wemos-Receiver");
   portalActive = wifiManager.getConfigPortalActive();
   Serial.println("[wifi] Setup portal: Wemos-Receiver / 192.168.4.1");
@@ -635,7 +856,7 @@ void setup() {
   mqtt.setConnectionTimeout(2000); mqtt.setKeepAliveInterval(15000);
   mqtt.setId("water-lake-" + String(ESP.getChipId(), HEX));
   mqtt.beginWill(mqttBase + "/availability", true, 1);
-  mqtt.print("offline"); mqtt.endWill();
+  mqtt.print(GATEWAY_OFFLINE); mqtt.endWill();
   WiFi.persistent(false); WiFi.mode(WIFI_STA); WiFi.setSleepMode(WIFI_NONE_SLEEP);
   wifiManager.setConfigPortalBlocking(false); wifiManager.setConnectTimeout(5);
   bool reset = resetWifiAtBoot();
@@ -648,7 +869,7 @@ void loop() {
   receiveRadio();
   serviceSensorTimeouts();
   if (wifiResetPending) {
-    wifiResetPending = false; wifiManager.resetSettings(); ESP.restart();
+    wifiResetPending = false; disconnectMqtt(); wifiManager.resetSettings(); ESP.restart();
   }
   if (portalActive) {
     wifiManager.process(); portalActive = wifiManager.getConfigPortalActive();
