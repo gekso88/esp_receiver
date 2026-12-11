@@ -5,8 +5,12 @@ const HA_AUTOMATIONS = "/config/automation/dashboard";
 const DEFAULT_TITLE = "Датчики воды";
 const RADIO_ENTITY = /^(?:binary_sensor|sensor)\.esp_receiver_([a-f0-9]{1,6})_(\d{1,3})_(?:water|connection|battery|temperature|humidity|status)$/;
 const GATEWAY_ENTITY = /^binary_sensor\.esp_receiver_([a-f0-9]{1,6})_gateway$/;
-const VIEWS = { number: "Крупное значение", bar: "Шкала", graph: "График", gauge: "Спидометр", level: "Вертикальный уровень" };
+const VIEWS = { hud: "Неоновый индикатор", number: "Крупное значение", bar: "Шкала", graph: "График", gauge: "Спидометр", level: "Вертикальный уровень" };
 const METRICS = { auto: "Автоматически", water: "Вода", temperature: "Температура", humidity: "Влажность", battery: "Заряд батареи", entity: "Другая сущность HA" };
+const SENSOR_METRICS = ["temperature", "humidity", "water", "battery"];
+const METRIC_ICONS = { temperature: "mdi:thermometer", humidity: "mdi:water-percent", battery: "mdi:battery", water: "mdi:water-outline" };
+const HUD_COLORS = { accent_color: "#27eff2", value_color: "#e9fdff", label_color: "#92dee4", panel_color: "#061822" };
+const HUD_SIZES = { normal: "1.34rem", large: "1.65rem", huge: "1.95rem" };
 const FONTS = {
   system: ["Системный", "var(--paper-font-body1_-_font-family, system-ui, sans-serif)"],
   rounded: ["Округлый", "ui-rounded, 'Trebuchet MS', system-ui, sans-serif"],
@@ -143,10 +147,18 @@ function readSensor(config, sensor, hass) {
     battery: Number.isFinite(percent) && percent >= 0 && percent <= 100 ? Math.round(percent) : undefined,
   };
   result.metric = readMetric(sensor, ids, states);
-  const { key: selection, id: metricId } = result.metric;
-  const key = selection !== "entity" ? selection : ["temperature", "humidity", "battery", "water"].find(type => metricId && metricId === ids[type]);
-  result.metric.stale = Boolean(key) && (result.connection === "offline" ||
-    (["temperature", "humidity"].includes(key) && ["waiting", "no_reading", "sensor_not_responding", "radio_offline"].includes(health)));
+  result.metrics = [result.metric];
+  if (sensor.show_all !== false) {
+    for (const type of SENSOR_METRICS) {
+      if (!ids[type] || !states[ids[type]] || result.metrics.some(metric => metric.id === ids[type])) continue;
+      result.metrics.push(readMetric({ metric: type }, ids, states));
+    }
+  }
+  for (const metric of result.metrics) {
+    const key = metric.key !== "entity" ? metric.key : SENSOR_METRICS.find(type => metric.id && metric.id === ids[type]);
+    metric.stale = Boolean(key) && (result.connection === "offline" ||
+      (["temperature", "humidity"].includes(key) && ["waiting", "no_reading", "sensor_not_responding", "radio_offline"].includes(health)));
+  }
   return result;
 }
 
@@ -168,7 +180,8 @@ function readMetric(sensor, ids, states) {
   const defaultUnit = { battery: "%", humidity: "%", temperature: "°C" }[key] || "";
   const unit = sensor.unit || entity?.attributes?.unit_of_measurement || defaultUnit;
   const label = sensor.metric_label || (key === "entity" ? entity?.attributes?.friendly_name || "Показатель" : METRICS[key]);
-  const value = metricNumber(entity?.state, binary);
+  const raw = metricNumber(entity?.state, binary);
+  const value = key === "battery" && (raw < 0 || raw > 100) ? undefined : raw;
   const text = value === undefined ? "—" : binary
     ? (key === "water" ? (value ? "Вода" : "Сухо") : (value ? "Вкл." : "Выкл."))
     : METRIC_FORMAT.format(value);
@@ -322,6 +335,56 @@ function metricVisual(view, metric, history, hours) {
   return graphic;
 }
 
+function setMetricStyle(node, sensor, metric) {
+  const style = sensor.metric_styles?.[metric.key];
+  const size = style?.font_size || sensor.font_size || "normal";
+  node.style.setProperty("--reading-size", SIZES[size]?.[1] || SIZES.normal[1]);
+  node.style.setProperty("--hud-number-size", HUD_SIZES[size] || HUD_SIZES.normal);
+  for (const [key, variable] of [["accent_color", "--hud-accent"], ["value_color", "--value-color"], ["label_color", "--label-color"]]) {
+    if (COLOR.test(style?.[key] || "")) node.style.setProperty(variable, style[key]);
+  }
+  if (metric.key === "battery" && metric.value !== undefined && metric.value < 30) {
+    node.classList.add("battery-warning");
+    node.style.setProperty("--hud-accent", metric.value < 20 ? "var(--error-color,#ff7189)" : "var(--warning-color,#f6bf64)");
+  }
+}
+
+function hudReadout(metric) {
+  const reading = element("div", "", "metric-module hud-readout");
+  const known = metric.value !== undefined;
+  const hasRange = metric.max > metric.min;
+  const ratio = known && hasRange ? Math.max(0, Math.min(1, (metric.value - metric.min) / (metric.max - metric.min))) : 0;
+  const dial = element("div", "", "hud-dial");
+  const svg = svgPart("svg", { viewBox: "0 0 112 112", "aria-hidden": "true" });
+  const center = { cx: 56, cy: 56, fill: "none" };
+  svg.append(svgPart("circle", { ...center, r: 52, class: "hud-outline" }),
+    svgPart("circle", { ...center, r: 45, class: "hud-ticks" }),
+    svgPart("circle", { ...center, r: 39, class: "hud-inner" }));
+  if (ratio > 0) svg.append(svgPart("circle", { ...center, r: 49, class: "hud-arc",
+    pathLength: 100, transform: "rotate(-90 56 56)", "stroke-dasharray": `${ratio * 100} 100` }));
+  const value = element("div", "", "hud-value");
+  value.append(element("span", metric.text, `hud-number${metric.binary || metric.text.length > 4 ? " hud-text-value" : ""}`));
+  if (known && metric.unit) value.append(element("span", metric.unit, "hud-unit"));
+  dial.append(svg, value);
+  const info = element("div", "", "hud-info");
+  const label = element("div", metric.label, "hud-label");
+  label.prepend(icon(METRIC_ICONS[metric.key] || "mdi:gauge"));
+  const segments = element("div", "", "hud-segments");
+  segments.setAttribute("aria-hidden", "true");
+  for (let i = 1; i <= 12; i++) {
+    segments.append(element("i", "", i <= Math.round(ratio * 12) ? "filled" : ""));
+  }
+  info.append(label, segments);
+  if (metric.stale && known) info.append(element("span", "Последнее показание", "hud-note"));
+  else if (!known) info.append(element("span", "Нет показаний", "hud-note"));
+  else if (!hasRange) info.append(element("span", "Проверьте минимум и максимум", "hud-note"));
+  else if (!metric.binary) info.append(rangeLabels(metric));
+  if (!hasRange || !known) reading.classList.add("hud-idle");
+  if (metric.stale) reading.classList.add("hud-stale");
+  reading.append(dial, info);
+  return reading;
+}
+
 function automationYaml(trigger, data, sensor) {
   const quote = value => JSON.stringify(String(value));
   const details = {
@@ -353,7 +416,7 @@ function automationYaml(trigger, data, sensor) {
 
 const CARD_STYLE = `
 :host { display:block; color:var(--primary-text-color); }
-ha-card { overflow:hidden; }
+ha-card { overflow:hidden; background:#050f18; color:#effcff; --primary-text-color:#effcff; --secondary-text-color:#9abac6; --secondary-background-color:#0d202a; --divider-color:#23414d; --primary-color:#27eff2; --success-color:#52e0ad; --error-color:#ff7189; --warning-color:#f6bf64; }
 header { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:18px 18px 14px; }
 .header-status { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:4px 8px; }
 h2 { font-size:19px; font-weight:650; margin:0; overflow-wrap:anywhere; }
@@ -363,11 +426,13 @@ h2 { font-size:19px; font-weight:650; margin:0; overflow-wrap:anywhere; }
 .offline,.critical { color:var(--error-color,#c33545); }
 .low { color:var(--warning-color,#a96b00); }
 .rows { list-style:none; padding:0 16px; margin:0; }
-.row { border-top:1px solid var(--divider-color,#d4d9da); display:grid; grid-template-columns:36px minmax(0,1fr) auto 36px; align-items:center; gap:4px 10px; padding:11px 0; }
+.row { --hud-accent:#27eff2; --hud-panel:#061822; --value-color:#e9fdff; --label-color:#92dee4; border-top:1px solid var(--divider-color,#d4d9da); display:grid; grid-template-columns:36px minmax(0,1fr) auto 36px; align-items:center; gap:8px 10px; padding:13px 0 15px; }
 .sensor-icon { display:grid; place-items:center; width:36px; height:36px; border-radius:10px; background:var(--secondary-background-color,#f1f4f7); color:var(--primary-color,#2374a4); }
 .name { font-weight:600; overflow-wrap:anywhere; }
 .water { display:block; font-size:12px; color:var(--secondary-text-color); }
-.reading { grid-column:2/-1; min-width:0; padding:5px 0 1px; font-family:var(--reading-font,inherit); }
+.measurements { grid-column:1/-1; display:grid; gap:8px; grid-template-columns:repeat(auto-fit,minmax(min(100%,228px),1fr)); }
+.metric-module { min-width:0; font-family:var(--reading-font,inherit); }
+.reading { padding:8px 12px; border:1px solid var(--divider-color); border-radius:8px; background:var(--hud-panel); }
 .reading-label { color:var(--label-color,var(--secondary-text-color)); font-size:.86rem; }
 .name { color:var(--label-color,var(--primary-text-color)); font-family:var(--reading-font,inherit); }
 .reading-value { display:flex; flex-wrap:wrap; align-items:baseline; column-gap:8px; line-height:1.1; color:var(--value-color,var(--primary-text-color)); }
@@ -389,6 +454,30 @@ h2 { font-size:19px; font-weight:650; margin:0; overflow-wrap:anywhere; }
 .graph-line,.gauge-track,.gauge-fill,.gauge-needle { fill:none; stroke:currentColor; stroke-linecap:round; stroke-linejoin:round; }
 .graph-line { stroke-width:2.2px; }.graph-point { fill:currentColor; }
 .gauge-track { stroke:var(--divider-color,#d4d9da); }.gauge-track,.gauge-fill { stroke-width:9px; }.gauge-needle { stroke-width:2.5px; }
+.hud-readout { --cut:13px; min-height:103px; position:relative; isolation:isolate; display:grid; grid-template-columns:clamp(83px,29%,112px) minmax(0,1fr); align-items:center; gap:10px; padding:8px 13px 8px 9px; color:var(--hud-accent); }
+.hud-readout::before,.hud-readout::after { content:""; position:absolute; pointer-events:none; clip-path:polygon(var(--cut) 0,calc(100% - var(--cut)) 0,100% var(--cut),100% calc(100% - var(--cut)),calc(100% - var(--cut)) 100%,0 100%,0 var(--cut)); }
+.hud-readout::before { inset:0; z-index:-2; background:currentColor; opacity:.8; }
+.hud-readout::after { --cut:12px; inset:1px; z-index:-1; background:linear-gradient(145deg,transparent 40%,#0004),var(--hud-panel); }
+.hud-dial { position:relative; width:100%; aspect-ratio:1; display:grid; place-items:center; }
+.hud-dial svg { position:absolute; inset:0; width:100%; height:100%; }
+.hud-outline,.hud-inner,.hud-ticks,.hud-arc { stroke:currentColor; }
+.hud-outline { stroke-width:1.2; }.hud-inner { stroke-width:1; opacity:.48; }
+.hud-ticks { stroke-width:4; stroke-dasharray:3.8 3.5; opacity:.46; }
+.hud-arc { stroke-width:2; filter:drop-shadow(0 0 3px currentColor); }
+.hud-value { position:relative; display:grid; justify-items:center; line-height:1; color:var(--value-color); }
+.hud-number { font-size:var(--hud-number-size,1.34rem); font-weight:700; font-variant-numeric:tabular-nums; }
+.hud-text-value { font-size:min(var(--hud-number-size,1.34rem),1.2rem); }
+.hud-unit { font-size:.69rem; margin-top:4px; color:var(--label-color); }
+.hud-info { min-width:0; display:grid; gap:6px; }
+.hud-info::before { content:""; margin-left:auto; width:24px; height:4px; background:repeating-linear-gradient(55deg,currentColor 0 2px,transparent 2px 5px); opacity:.55; }
+.hud-label { display:flex; align-items:center; gap:5px; color:var(--label-color); font-weight:630; font-size:.77rem; letter-spacing:.065em; text-transform:uppercase; overflow-wrap:anywhere; }
+.hud-label ha-icon { color:var(--hud-accent); flex:none; --mdc-icon-size:16px; }
+.hud-segments { display:grid; grid-template-columns:repeat(12,minmax(0,1fr)); gap:3px; height:14px; padding:2px 0; border-block:1px solid currentColor; }
+.hud-segments i { background:currentColor; opacity:.18; }.hud-segments i.filled { opacity:.88; box-shadow:0 0 5px -1px currentColor; }
+.hud-readout .range-labels { color:var(--label-color); margin:0; opacity:.78; }
+.hud-note { color:var(--label-color); font-size:.71rem; }
+.battery-warning .hud-value,.battery-warning .reading-value { color:var(--hud-accent); }
+.hud-idle .hud-arc,.hud-stale .hud-arc { filter:none; }.hud-stale .hud-segments { opacity:.56; }
 .metrics { display:flex; align-items:center; justify-content:flex-end; gap:9px; }
 .battery { min-width:47px; justify-content:flex-end; white-space:nowrap; }
 .link-text { white-space:nowrap; }
@@ -652,13 +741,13 @@ class EspReceiverCard extends HTMLElement {
   sensorRow(sensor, data) {
     const row = element("li", "", "row");
     row.style.setProperty("--reading-font", FONTS[sensor.font]?.[1] || FONTS.system[1]);
-    row.style.setProperty("--reading-size", SIZES[sensor.font_size]?.[1] || SIZES.normal[1]);
+    if (COLOR.test(sensor.accent_color || "")) row.style.setProperty("--hud-accent", sensor.accent_color);
+    if (COLOR.test(sensor.panel_color || "")) row.style.setProperty("--hud-panel", sensor.panel_color);
     if (COLOR.test(sensor.value_color || "")) row.style.setProperty("--value-color", sensor.value_color);
     if (COLOR.test(sensor.label_color || "")) row.style.setProperty("--label-color", sensor.label_color);
     const mark = element("div", "", "sensor-icon");
     const metric = data.metric;
-    const metricIcon = { temperature: "mdi:thermometer", humidity: "mdi:water-percent", battery: "mdi:battery" }[metric.key];
-    mark.append(icon(sensor.icon || metricIcon || "mdi:water-outline"));
+    mark.append(icon(sensor.icon || METRIC_ICONS[metric.key] || "mdi:gauge"));
     const title = element("div", data.name, "name");
     const healthLabel = {
       gateway_offline: "Шлюз не в сети",
@@ -668,7 +757,7 @@ class EspReceiverCard extends HTMLElement {
       radio_unknown: "Связь неизвестна",
     }[data.health];
     if (healthLabel) title.append(element("span", healthLabel, "water"));
-    if (metric.id !== data.ids.water && data.water !== "unknown") {
+    if (!data.metrics.some(reading => reading.id === data.ids.water) && data.water !== "unknown") {
       title.append(element("span", data.water === "on" ? "Вода" : "Сухо", "water"));
     }
     const metrics = element("div", "", "metrics");
@@ -683,21 +772,30 @@ class EspReceiverCard extends HTMLElement {
       `badge battery ${charge < 20 ? "critical" : charge < 30 ? "low" : ""}`);
     battery.title = charge === undefined ? "Заряд неизвестен" : `Заряд около ${charge}%`;
     battery.prepend(icon(batteryIcon(charge)));
-    metrics.append(link, battery);
+    metrics.append(link);
+    if (!data.metrics.some(reading => reading.key === "battery" || (reading.id && reading.id === data.ids.battery))) metrics.append(battery);
     const automation = iconButton("mdi:robot-outline", `Автоматизация · ${data.name}`, () => this.showAutomation(sensor, data));
     automation.disabled = !data.metric.id && !Object.values(data.ids).some(Boolean);
     row.append(mark, title, metrics, automation);
-    const reading = element("div", "", "reading");
-    const value = element("div", "", "reading-value");
-    value.append(element("span", metric.text, "reading-number"));
-    if (metric.unit && metric.value !== undefined) value.append(element("span", metric.unit, "reading-unit"));
-    reading.append(element("div", metric.label, "reading-label"), value);
-    if (metric.stale && metric.value !== undefined) reading.append(element("div", "Последнее показание", "visual-note"));
+    const readings = element("div", "", "measurements");
     const hours = historyHours(sensor);
-    const view = Object.hasOwn(VIEWS, sensor.presentation) ? sensor.presentation : "number";
-    const visual = metricVisual(view, metric, this.history.get(`${hours}/${metric.id}`), hours);
-    if (visual) reading.append(visual);
-    row.append(reading);
+    for (const [index, item] of data.metrics.entries()) {
+      const view = index === 0 && Object.hasOwn(VIEWS, sensor.presentation) ? sensor.presentation : "hud";
+      const reading = view === "hud" ? hudReadout(item) : element("div", "", "metric-module reading");
+      setMetricStyle(reading, sensor, item);
+      if (view !== "hud") {
+        const value = element("div", "", "reading-value");
+        value.append(element("span", item.text, "reading-number"));
+        if (item.unit && item.value !== undefined) value.append(element("span", item.unit, "reading-unit"));
+        reading.append(element("div", item.label, "reading-label"), value);
+        if (item.stale && item.value !== undefined) reading.append(element("div", "Последнее показание", "visual-note"));
+        const visual = metricVisual(view, item, this.history.get(`${hours}/${item.id}`), hours);
+        if (visual) reading.append(visual);
+      }
+      reading.dataset.metric = item.key;
+      readings.append(reading);
+    }
+    row.append(readings);
     const exceeded = thresholdState(sensor, data);
     if (Object.hasOwn(LIMITS, exceeded)) {
       const alert = element("div", thresholdMessage(exceeded, sensor, metric), "alert threshold-alert");
@@ -759,7 +857,7 @@ function selectField(label, value, choices, onChange) {
 function colorField(label, value, fallback, onChange) {
   const field = inputField(label, COLOR.test(value || "") ? value : fallback, "", onChange);
   field.input.type = "color";
-  const reset = element("button", "Цвет темы");
+  const reset = element("button", "По умолчанию");
   reset.type = "button";
   reset.addEventListener("click", () => onChange(""));
   const group = element("div");
@@ -772,6 +870,7 @@ class EspReceiverCardEditor extends HTMLElement {
     super();
     const root = this.attachShadow({ mode: "open" });
     this.content = element("div");
+    this.metricStyleSelection = new Map();
     root.append(element("style", EDITOR_STYLE), this.content);
   }
 
@@ -877,28 +976,57 @@ class EspReceiverCardEditor extends HTMLElement {
       });
       const appearance = element("div", "", "editor-grid");
       for (const [key, label, choices, fallback] of [
-        ["presentation", "Вид", Object.entries(VIEWS), "number"],
+        ["presentation", "Вид основного показателя", Object.entries(VIEWS), "hud"],
         ["metric", "Основной показатель", Object.entries(METRICS), "auto"],
         ["font", "Шрифт", Object.entries(FONTS).map(([id, [name]]) => [id, name]), "system"],
         ["font_size", "Размер показания", Object.entries(SIZES).map(([id, [name]]) => [id, name]), "normal"],
       ]) {
         appearance.append(selectField(label, sensor[key] || fallback, choices, value => set(key, value)).wrapper);
       }
-      appearance.append(colorField("Цвет значения", sensor.value_color, "#2383b8", value => set("value_color", value)),
-        colorField("Цвет названия и подписи", sensor.label_color, "#496574", value => set("label_color", value)));
+      appearance.append(selectField("Показания в карточке", sensor.show_all === false ? "main" : "all",
+        [["all", "Все доступные"], ["main", "Только основное"]], value => set("show_all", value === "all")).wrapper);
+      for (const [key, label] of [["accent_color", "Контур и шкала"], ["panel_color", "Фон показаний"],
+        ["value_color", "Цвет значения"], ["label_color", "Цвет подписей"]]) {
+        appearance.append(colorField(label, sensor[key], HUD_COLORS[key], value => set(key, value)));
+      }
       const iconField = inputField("Иконка MDI", sensor.icon, "mdi:water-outline", value => set("icon", value));
       iconField.input.setAttribute("list", "receiver-icons");
       const iconGroup = element("div", "", "icon-field");
       iconGroup.append(iconField.wrapper, icon(sensor.icon || "mdi:water-outline"));
       details.append(inputField("Название", sensor.name, "Подвал", value => set("name", value)).wrapper, iconGroup, appearance);
+      const styles = element("details");
+      styles.dataset.id = `metrics-${sensor.id}`;
+      styles.open = opened.has(styles.dataset.id);
+      styles.append(element("summary", "Оформление отдельного показания"));
+      const measured = readSensor(this.config, sensor, this._hass);
+      const styleOptions = [...new Set(measured.metrics.map(metric => metric.key).concat(SENSOR_METRICS))];
+      const selection = this.metricStyleSelection.get(sensor.id) || measured.metric.key;
+      const chosenMetric = styleOptions.includes(selection) ? selection : styleOptions[0];
+      styles.append(selectField("Показание", chosenMetric, styleOptions.map(key => [key, METRICS[key]]), value => {
+        this.metricStyleSelection.set(sensor.id, value);
+        this.render();
+      }).wrapper);
+      const individualStyle = sensor.metric_styles?.[chosenMetric] || {};
+      const setStyle = (key, value) => set("metric_styles", {
+        ...sensor.metric_styles,
+        [chosenMetric]: { ...individualStyle, [key]: value },
+      });
+      const fields = element("div", "", "editor-grid");
+      fields.append(selectField("Размер шрифта", individualStyle.font_size || "",
+        [["", "Как у датчика"], ...Object.entries(SIZES).map(([id, [name]]) => [id, name])],
+        value => setStyle("font_size", value)).wrapper);
+      for (const [key, label] of [["value_color", "Цвет значения"], ["label_color", "Цвет подписи"], ["accent_color", "Цвет шкалы"]]) {
+        fields.append(colorField(label, individualStyle[key], sensor[key] || HUD_COLORS[key], value => setStyle(key, value)));
+      }
+      styles.append(fields);
+      details.append(styles);
       if (sensor.metric === "entity") {
         details.append(inputField("Сущность показателя", sensor.metric_entity, "sensor.water_level", value => set("metric_entity", value)).wrapper);
       }
-      const measured = readSensor(this.config, sensor, this._hass).metric;
-      if (!measured.binary || !sensor.metric || sensor.metric === "auto") details.append(this.thresholdEditor(sensor, set));
-      if (sensor.presentation && sensor.presentation !== "number") {
+      if (!measured.metric.binary || !sensor.metric || sensor.metric === "auto") details.append(this.thresholdEditor(sensor, set));
+      if (sensor.presentation !== "number") {
         const bounds = element("div", "", "editor-grid");
-        const metric = readSensor(this.config, sensor, this._hass).metric;
+        const metric = measured.metric;
         if (!metric.binary) {
           for (const [key, label] of [["min", "Минимум"], ["max", "Максимум"]]) {
             const field = inputField(label, sensor[key], String(metric[key]), value => set(key, value === "" ? "" : Number(value)));
