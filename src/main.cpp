@@ -6,6 +6,7 @@
 #include <ESP8266WiFi.h>
 #include <LittleFS.h>
 #include <RCSwitch.h>
+#include <Ticker.h>
 #include <WiFiManager.h>
 #include "WebPage.h"
 
@@ -16,13 +17,17 @@ constexpr size_t MAX_SENSORS = 32;
 constexpr size_t SENSOR_LIMIT = 20;
 constexpr size_t SENSOR_NAME_SIZE = 25;
 constexpr unsigned long RADIO_BURST_MS = 1500, WIFI_PORTAL_AFTER_MS = 30000;
-constexpr unsigned long WIFI_RETRY_MS = 15000, WIFI_RESTART_AFTER_MS = 5UL * 60 * 1000;
+constexpr unsigned long WIFI_RETRY_MS = 15000;
+constexpr uint8_t WIFI_MAX_ATTEMPTS = 5;
+constexpr unsigned LED_TICK_MS = 125;
+constexpr uint8_t MAX_PENDING_LED_FLASHES = 8;
 constexpr unsigned long SENSOR_OFFLINE_MS = 30000;
 constexpr unsigned long CLIMATE_OFFLINE_MS = 180000;
 constexpr unsigned long CLIMATE_READING_TIMEOUT_MS = 75000;
 constexpr unsigned HA_STATE_EXPIRY_SECONDS = 60;
 constexpr const char *GATEWAY_OFFLINE = "00";
 enum class SensorHealth : uint8_t { Waiting, Ok, RadioOffline, RadioUnknown, NoReading, SensorNotResponding };
+enum class LedMode : uint8_t { Off, Activity, BrokerOffline };
 struct SensorLabels {
   char displayName[37] = {};
   char alertText[53] = {};
@@ -54,11 +59,15 @@ ESP8266WebServer server(80);
 WiFiManager wifiManager;
 WiFiClient transport;
 MqttClient mqtt(transport);
+Ticker statusLed;
+volatile LedMode ledMode = LedMode::Off;
+volatile uint8_t pendingLedFlashes = 0;
 char mqttHost[65] = {}, mqttUser[65] = {}, mqttPassword[129] = {};
 uint16_t mqttPort = 1883;
 bool mqttEnabled = false, storageReady = false, webStarted = false, routesRegistered = false;
 bool mqttRestart = false, portalActive = false, wifiResetPending = false;
 bool wifiConfigured = false, wifiRecovering = false;
+uint8_t wifiAttempts = 0;
 unsigned long wifiLostAt = 0, wifiLastAttempt = 0, nextMqttAttempt = 0, lastPacketAt = 0;
 unsigned long radioLastLevelChangeAt = 0;
 uint32_t radioSampleChanges = 0;
@@ -608,9 +617,33 @@ String sensorMqttName(const Sensor &sensor) {
   return sensor.name[0] ? String(sensor.name) : "sensor_" + String(sensor.id);
 }
 
+void tickStatusLed() {
+  static bool lit = false;
+  const LedMode mode = ledMode;
+  if (mode == LedMode::Off) pendingLedFlashes = 0;
+  if (lit) {
+    lit = false;
+  } else if (mode == LedMode::BrokerOffline) {
+    lit = true;
+  } else if (mode == LedMode::Activity && pendingLedFlashes) {
+    --pendingLedFlashes;
+    lit = true;
+  }
+  digitalWrite(LED_BUILTIN, lit ? LOW : HIGH); // The D1 mini LED is active-low.
+}
+
+void updateStatusLed() {
+  if (!mqttEnabled || !mqttHost[0]) ledMode = LedMode::Off;
+  else if (WiFi.status() == WL_CONNECTED && mqtt.connected()) ledMode = LedMode::Activity;
+  else ledMode = LedMode::BrokerOffline;
+}
+
 bool publishMqtt(const String &topic, const String &payload) {
   if (mqtt.beginMessage(topic, payload.length(), true, 1) &&
-      mqtt.print(payload) == payload.length() && mqtt.endMessage() == 1) return true;
+      mqtt.print(payload) == payload.length() && mqtt.endMessage() == 1) {
+    if (pendingLedFlashes < MAX_PENDING_LED_FLASHES) ++pendingLedFlashes;
+    return true;
+  }
   ++publishFailures;
   transport.stop();
   return false;
@@ -870,27 +903,32 @@ void serviceWifi() {
   const unsigned long now = millis();
   if (!wifiRecovering) {
     wifiRecovering = true;
-    wifiLostAt = wifiLastAttempt = now;
-    Serial.println("[wifi] Connection lost; waiting for saved network");
+    wifiLostAt = now;
+    wifiAttempts = 0;
   }
-  if (now - wifiLostAt >= WIFI_RESTART_AFTER_MS) {
-    Serial.println("[wifi] No connection for 5 minutes; restarting");
+  if (wifiAttempts && now - wifiLastAttempt < WIFI_RETRY_MS) return;
+  if (wifiAttempts >= WIFI_MAX_ATTEMPTS) {
+    Serial.println("[wifi] Five attempts failed; restarting");
     ESP.restart();
     return;
   }
   if (!portalActive && now - wifiLostAt >= WIFI_PORTAL_AFTER_MS) startPortal();
-  if (now - wifiLastAttempt >= WIFI_RETRY_MS) {
-    wifiLastAttempt = now;
-    // WiFiManager may disable STA when it opens the portal. begin() re-enables it.
-    if (WiFi.status() != WL_CONNECTED && !WiFi.reconnect()) WiFi.begin();
-  }
+  if (WiFi.status() == WL_CONNECTED) return;
+  Serial.printf("[wifi] Connecting to saved network (%u/%u)\n", ++wifiAttempts, WIFI_MAX_ATTEMPTS);
+  // WiFiManager may disable STA when it opens the portal. begin() re-enables it.
+  if (!WiFi.reconnect()) WiFi.begin();
+  wifiLastAttempt = millis();
 }
 void setup() {
   Serial.begin(115200); Serial.println("\n[receiver] Starting");
+  digitalWrite(LED_BUILTIN, HIGH);
+  pinMode(LED_BUILTIN, OUTPUT);
   pinMode(RADIO_PIN, INPUT);
   lastRadioLevel = digitalRead(RADIO_PIN) == HIGH;
   radio.enableReceive(RADIO_PIN);
   loadSettings();
+  updateStatusLed();
+  statusLed.attach_ms(LED_TICK_MS, tickStatusLed);
   mqttBase = "water_lake/" + String(ESP.getChipId(), HEX);
   transport.setTimeout(750); mqtt.setTimeout(500);
   mqtt.setConnectionTimeout(2000); mqtt.setKeepAliveInterval(15000);
@@ -902,11 +940,7 @@ void setup() {
   bool reset = resetWifiAtBoot();
   if (reset) wifiManager.resetSettings();
   wifiConfigured = !reset && wifiManager.getWiFiIsSaved();
-  if (wifiConfigured) {
-    WiFi.begin();
-    wifiRecovering = true;
-    wifiLostAt = wifiLastAttempt = millis();
-  } else startPortal();
+  if (!wifiConfigured) startPortal();
 }
 void loop() {
   sampleRadioPin();
@@ -916,9 +950,11 @@ void loop() {
     wifiResetPending = false; disconnectMqtt(); wifiManager.resetSettings(); ESP.restart();
   }
   serviceWifi();
+  updateStatusLed();
   if (webStarted) server.handleClient();
   sampleRadioPin();
   receiveRadio();
   if (!portalActive) serviceMqtt();
+  updateStatusLed();
   delay(1);
 }
