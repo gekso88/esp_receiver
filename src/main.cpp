@@ -16,6 +16,7 @@ constexpr size_t MAX_SENSORS = 32;
 constexpr size_t SENSOR_LIMIT = 20;
 constexpr size_t SENSOR_NAME_SIZE = 25;
 constexpr unsigned long RADIO_BURST_MS = 1500, WIFI_PORTAL_AFTER_MS = 30000;
+constexpr unsigned long WIFI_RETRY_MS = 15000, WIFI_RESTART_AFTER_MS = 5UL * 60 * 1000;
 constexpr unsigned long SENSOR_OFFLINE_MS = 30000;
 constexpr unsigned long CLIMATE_OFFLINE_MS = 180000;
 constexpr unsigned long CLIMATE_READING_TIMEOUT_MS = 75000;
@@ -57,8 +58,8 @@ char mqttHost[65] = {}, mqttUser[65] = {}, mqttPassword[129] = {};
 uint16_t mqttPort = 1883;
 bool mqttEnabled = false, storageReady = false, webStarted = false, routesRegistered = false;
 bool mqttRestart = false, portalActive = false, wifiResetPending = false;
-bool wifiLogged = false;
-unsigned long wifiLostAt = 0, nextMqttAttempt = 0, lastPacketAt = 0;
+bool wifiConfigured = false, wifiRecovering = false;
+unsigned long wifiLostAt = 0, wifiLastAttempt = 0, nextMqttAttempt = 0, lastPacketAt = 0;
 unsigned long radioLastLevelChangeAt = 0;
 uint32_t radioSampleChanges = 0;
 bool lastRadioLevel = false;
@@ -845,6 +846,45 @@ void startPortal() {
   portalActive = wifiManager.getConfigPortalActive();
   Serial.println("[wifi] Setup portal: Wemos-Receiver / 192.168.4.1");
 }
+void serviceWifi() {
+  if (portalActive) {
+    wifiManager.process();
+    portalActive = wifiManager.getConfigPortalActive();
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!wifiConfigured || wifiRecovering) {
+      Serial.printf("[wifi] Connected to %s, IP: %s\n", WiFi.SSID().c_str(),
+                    WiFi.localIP().toString().c_str());
+    }
+    wifiConfigured = true;
+    wifiRecovering = false;
+    if (portalActive) {
+      wifiManager.stopConfigPortal();
+      portalActive = wifiManager.getConfigPortalActive();
+    }
+    if (!portalActive && WiFi.status() == WL_CONNECTED) startWeb();
+    return;
+  }
+  if (!wifiConfigured) return; // Leave the initial setup portal open until configured.
+
+  const unsigned long now = millis();
+  if (!wifiRecovering) {
+    wifiRecovering = true;
+    wifiLostAt = wifiLastAttempt = now;
+    Serial.println("[wifi] Connection lost; waiting for saved network");
+  }
+  if (now - wifiLostAt >= WIFI_RESTART_AFTER_MS) {
+    Serial.println("[wifi] No connection for 5 minutes; restarting");
+    ESP.restart();
+    return;
+  }
+  if (!portalActive && now - wifiLostAt >= WIFI_PORTAL_AFTER_MS) startPortal();
+  if (now - wifiLastAttempt >= WIFI_RETRY_MS) {
+    wifiLastAttempt = now;
+    // WiFiManager may disable STA when it opens the portal. begin() re-enables it.
+    if (WiFi.status() != WL_CONNECTED && !WiFi.reconnect()) WiFi.begin();
+  }
+}
 void setup() {
   Serial.begin(115200); Serial.println("\n[receiver] Starting");
   pinMode(RADIO_PIN, INPUT);
@@ -861,8 +901,12 @@ void setup() {
   wifiManager.setConfigPortalBlocking(false); wifiManager.setConnectTimeout(5);
   bool reset = resetWifiAtBoot();
   if (reset) wifiManager.resetSettings();
-  if (reset || !WiFi.SSID().length()) startPortal();
-  else { WiFi.begin(); wifiLostAt = millis(); }
+  wifiConfigured = !reset && wifiManager.getWiFiIsSaved();
+  if (wifiConfigured) {
+    WiFi.begin();
+    wifiRecovering = true;
+    wifiLostAt = wifiLastAttempt = millis();
+  } else startPortal();
 }
 void loop() {
   sampleRadioPin();
@@ -871,24 +915,7 @@ void loop() {
   if (wifiResetPending) {
     wifiResetPending = false; disconnectMqtt(); wifiManager.resetSettings(); ESP.restart();
   }
-  if (portalActive) {
-    wifiManager.process(); portalActive = wifiManager.getConfigPortalActive();
-  }
-  if (WiFi.status() == WL_CONNECTED) {
-    if (!wifiLogged) {
-      Serial.printf("[wifi] Connected to %s, IP: %s\n", WiFi.SSID().c_str(),
-                    WiFi.localIP().toString().c_str());
-      wifiLogged = true;
-    }
-    wifiLostAt = 0;
-    if (!portalActive) startWeb();
-  } else if (!portalActive) {
-    wifiLogged = false;
-    if (!wifiLostAt) wifiLostAt = millis();
-    if (millis() - wifiLostAt >= WIFI_PORTAL_AFTER_MS) startPortal();
-  } else {
-    wifiLogged = false;
-  }
+  serviceWifi();
   if (webStarted) server.handleClient();
   sampleRadioPin();
   receiveRadio();
