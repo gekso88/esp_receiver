@@ -740,6 +740,8 @@ bool publishSensorDiscovery(const Sensor &sensor, const String &stateTopic) {
   link["availability_topic"] = availability;
   link["payload_not_available"] = GATEWAY_OFFLINE;
   link["state_topic"] = prefix + "/status";
+  link["json_attributes_topic"] = prefix + "/status";
+  link["json_attributes_template"] = "{{ {'rf_packet_count': value_json.rf_packet_count, 'rf_packet_age_ms': value_json.rf_packet_age_ms} | tojson if value_json.rf_packet_count is defined else '{}' }}";
   link["value_template"] = "{{ 'ON' if value_json.online == true else 'OFF' if value_json.online == false else 'None' }}";
   link["expire_after"] = sensor.climate ? 180 : HA_STATE_EXPIRY_SECONDS;
   JsonObject status = components["status"].to<JsonObject>();
@@ -812,6 +814,9 @@ void serviceMqtt() {
       JsonObject object = doc.to<JsonObject>();
       object["sensor_id"] = s.id;
       fillSensorHealth(object, s, now);
+      object["rf_packet_count"] = s.bursts;
+      if (s.frames) object["rf_packet_age_ms"] = now - s.lastSeen;
+      else object["rf_packet_age_ms"] = nullptr;
       if (!publishMqttJson(prefix + "/status", doc)) return;
       s.statusPending = false;
     }
