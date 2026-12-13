@@ -27,7 +27,7 @@ constexpr unsigned long CLIMATE_READING_TIMEOUT_MS = 75000;
 constexpr unsigned HA_STATE_EXPIRY_SECONDS = 60;
 constexpr const char *GATEWAY_OFFLINE = "00";
 enum class SensorHealth : uint8_t { Waiting, Ok, RadioOffline, RadioUnknown, NoReading, SensorNotResponding };
-enum class LedMode : uint8_t { Off, Activity, BrokerOffline };
+enum class LedMode : uint8_t { Off, Activity, FastBlink };
 struct SensorLabels {
   char displayName[37] = {};
   char alertText[53] = {};
@@ -623,7 +623,7 @@ void tickStatusLed() {
   if (mode == LedMode::Off) pendingLedFlashes = 0;
   if (lit) {
     lit = false;
-  } else if (mode == LedMode::BrokerOffline) {
+  } else if (mode == LedMode::FastBlink) {
     lit = true;
   } else if (mode == LedMode::Activity && pendingLedFlashes) {
     --pendingLedFlashes;
@@ -633,9 +633,12 @@ void tickStatusLed() {
 }
 
 void updateStatusLed() {
-  if (!mqttEnabled || !mqttHost[0]) ledMode = LedMode::Off;
-  else if (WiFi.status() == WL_CONNECTED && mqtt.connected()) ledMode = LedMode::Activity;
-  else ledMode = LedMode::BrokerOffline;
+  const bool mqttConfigured = mqttEnabled && mqttHost[0];
+  if (WiFi.status() != WL_CONNECTED || (mqttConfigured && !mqtt.connected())) {
+    ledMode = LedMode::FastBlink;
+  } else {
+    ledMode = mqttConfigured ? LedMode::Activity : LedMode::Off;
+  }
 }
 
 bool publishMqtt(const String &topic, const String &payload) {
