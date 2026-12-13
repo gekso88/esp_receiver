@@ -9,6 +9,9 @@
 #include <Ticker.h>
 #include <WiFiManager.h>
 #include "WebPage.h"
+extern "C" {
+#include <user_interface.h>
+}
 
 // SYN480R DATA -> D5 (GPIO14); optional Wi-Fi reset button D7 -> GND.
 constexpr uint8_t RADIO_PIN = 14, WIFI_BUTTON_PIN = 13;
@@ -20,6 +23,7 @@ constexpr unsigned long RADIO_BURST_MS = 1500, WIFI_PORTAL_AFTER_MS = 30000;
 constexpr unsigned long WIFI_RETRY_MS = 15000;
 constexpr uint8_t WIFI_MAX_ATTEMPTS = 5;
 constexpr unsigned LED_TICK_MS = 125;
+constexpr unsigned long LOOP_WATCHDOG_TIMEOUT_MS = 30000;
 constexpr uint8_t MAX_PENDING_LED_FLASHES = 8;
 constexpr unsigned long SENSOR_OFFLINE_MS = 30000;
 constexpr unsigned long CLIMATE_OFFLINE_MS = 180000;
@@ -60,6 +64,8 @@ WiFiManager wifiManager;
 WiFiClient transport;
 MqttClient mqtt(transport);
 Ticker statusLed;
+Ticker loopWatchdog;
+volatile unsigned long lastLoopCompletedAt = 0;
 volatile LedMode ledMode = LedMode::Off;
 volatile uint8_t pendingLedFlashes = 0;
 char mqttHost[65] = {}, mqttUser[65] = {}, mqttPassword[129] = {};
@@ -333,6 +339,8 @@ void sendStatus() {
   doc["mqtt_last_error"] = lastMqttError;
   doc["mqtt_topic"] = mqttBase;
   doc["uptime_ms"] = millis();
+  doc["loop_watchdog_timeout_ms"] = LOOP_WATCHDOG_TIMEOUT_MS;
+  doc["reset_reason"] = ESP.getResetReason();
   doc["free_heap"] = ESP.getFreeHeap();
   doc["storage_ready"] = storageReady;
   doc["radio_pin"] = "D5";
@@ -928,7 +936,14 @@ void serviceWifi() {
   wifiLastAttempt = millis();
 }
 void setup() {
-  Serial.begin(115200); Serial.println("\n[receiver] Starting");
+  Serial.begin(115200);
+  Serial.printf("\n[receiver] Starting, reset: %s, loop watchdog: %lu ms\n",
+                ESP.getResetReason().c_str(), LOOP_WATCHDOG_TIMEOUT_MS);
+  lastLoopCompletedAt = millis();
+  // The SDK timer still runs if loop() is stuck in code that yields to Wi-Fi.
+  loopWatchdog.attach_ms(1000, []() {
+    if (millis() - lastLoopCompletedAt >= LOOP_WATCHDOG_TIMEOUT_MS) system_restart();
+  });
   digitalWrite(LED_BUILTIN, HIGH);
   pinMode(LED_BUILTIN, OUTPUT);
   pinMode(RADIO_PIN, INPUT);
@@ -965,4 +980,5 @@ void loop() {
   if (!portalActive) serviceMqtt();
   updateStatusLed();
   delay(1);
+  lastLoopCompletedAt = millis();
 }
