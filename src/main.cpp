@@ -22,6 +22,9 @@ constexpr size_t SENSOR_NAME_SIZE = 25;
 constexpr unsigned long RADIO_BURST_MS = 1500, WIFI_PORTAL_AFTER_MS = 30000;
 constexpr unsigned long WIFI_RETRY_MS = 15000;
 constexpr uint8_t WIFI_MAX_ATTEMPTS = 5;
+constexpr uint8_t WIFI_PRIMARY_ATTEMPTS = 3;
+constexpr size_t WIFI_PROFILE_LIMIT = 5;
+constexpr int32_t WIFI_UNSEEN_RSSI = -128;
 constexpr unsigned LED_TICK_MS = 125;
 constexpr unsigned long LOOP_WATCHDOG_TIMEOUT_MS = 30000;
 constexpr uint8_t MAX_PENDING_LED_FLASHES = 8;
@@ -73,7 +76,10 @@ uint16_t mqttPort = 1883;
 bool mqttEnabled = false, storageReady = false, webStarted = false, routesRegistered = false;
 bool mqttRestart = false, portalActive = false, wifiResetPending = false;
 bool wifiConfigured = false, wifiRecovering = false;
+bool wifiScanning = false, wifiScanned = false;
 uint8_t wifiAttempts = 0;
+int8_t wifiTarget = -1, wifiRecoveryPrimary = -1;
+unsigned long wifiScanStartedAt = 0;
 unsigned long wifiLostAt = 0, wifiLastAttempt = 0, nextMqttAttempt = 0, lastPacketAt = 0;
 unsigned long radioLastLevelChangeAt = 0;
 uint32_t radioSampleChanges = 0;
@@ -200,6 +206,90 @@ constexpr size_t SENSOR_LABELS_OFFSET = sizeof(StoredSettings) + sizeof(SENSOR_L
 constexpr size_t EEPROM_SETTINGS_SIZE = SENSOR_LABELS_OFFSET + MAX_SENSORS * sizeof(SensorLabels);
 static_assert(EEPROM_SETTINGS_SIZE <= 4096, "Settings must fit in one EEPROM sector");
 
+struct WifiProfile {
+  char ssid[33];
+  char password[65];
+};
+struct WifiProfiles {
+  uint32_t magic;
+  uint8_t preferred;
+  WifiProfile entries[WIFI_PROFILE_LIMIT];
+  uint32_t checksum;
+};
+struct WifiCandidate {
+  int32_t rssi;
+  int32_t channel;
+  uint8_t bssid[6];
+};
+constexpr uint32_t WIFI_PROFILES_MAGIC = 0x57494601;
+// The settings writer uses at most SENSOR_LIMIT label slots.
+constexpr size_t WIFI_PROFILES_OFFSET = SENSOR_LABELS_OFFSET + SENSOR_LIMIT * sizeof(SensorLabels);
+static_assert(WIFI_PROFILES_OFFSET + sizeof(WifiProfiles) <= EEPROM_SETTINGS_SIZE,
+              "Wi-Fi profiles must fit after the active sensor labels");
+WifiProfiles wifiProfiles{};
+WifiCandidate wifiCandidates[WIFI_PROFILE_LIMIT];
+
+uint32_t wifiProfilesChecksum(const WifiProfiles &profiles) {
+  const auto *bytes = reinterpret_cast<const uint8_t *>(&profiles);
+  uint32_t hash = 2166136261u;
+  for (size_t i = 0; i < offsetof(WifiProfiles, checksum); ++i) hash = (hash ^ bytes[i]) * 16777619u;
+  return hash;
+}
+
+bool saveWifiProfiles(WifiProfiles &profiles) {
+  if (!storageReady) return false;
+  profiles.magic = WIFI_PROFILES_MAGIC;
+  profiles.checksum = wifiProfilesChecksum(profiles);
+  EEPROM.put(WIFI_PROFILES_OFFSET, profiles);
+  if (!EEPROM.commit()) {
+    EEPROM.put(WIFI_PROFILES_OFFSET, wifiProfiles);
+    return false;
+  }
+  wifiProfiles = profiles;
+  return true;
+}
+
+int8_t findWifiProfile(const char *ssid) {
+  for (size_t i = 0; i < WIFI_PROFILE_LIMIT; ++i) {
+    if (!strcmp(wifiProfiles.entries[i].ssid, ssid)) return i;
+  }
+  return -1;
+}
+
+void loadWifiProfiles() {
+  if (storageReady) EEPROM.get(WIFI_PROFILES_OFFSET, wifiProfiles);
+  if (wifiProfiles.magic == WIFI_PROFILES_MAGIC && wifiProfiles.preferred < WIFI_PROFILE_LIMIT &&
+      wifiProfiles.checksum == wifiProfilesChecksum(wifiProfiles)) return;
+
+  wifiProfiles = {};
+  const String ssid = wifiManager.getWiFiSSID();
+  if (!ssid.length()) return;
+  WifiProfiles migrated{};
+  strlcpy(migrated.entries[0].ssid, ssid.c_str(), sizeof(migrated.entries[0].ssid));
+  strlcpy(migrated.entries[0].password, wifiManager.getWiFiPass().c_str(), sizeof(migrated.entries[0].password));
+  if (!saveWifiProfiles(migrated)) {
+    wifiProfiles = migrated;
+    Serial.println("[wifi] Could not save migrated Wi-Fi profiles");
+  }
+}
+
+void rememberPortalNetwork() {
+  const String ssid = wifiManager.getWiFiSSID();
+  if (!ssid.length()) return;
+  int8_t index = findWifiProfile(ssid.c_str());
+  if (index < 0) index = findWifiProfile("");
+  if (index < 0) { Serial.println("[wifi] Profile list full"); return; }
+  WifiProfiles updated = wifiProfiles;
+  auto &profile = updated.entries[index];
+  strlcpy(profile.ssid, ssid.c_str(), sizeof(profile.ssid));
+  strlcpy(profile.password, wifiManager.getWiFiPass().c_str(), sizeof(profile.password));
+  updated.preferred = index;
+  if (!saveWifiProfiles(updated)) {
+    wifiProfiles = updated;
+    Serial.println("[wifi] Could not save portal Wi-Fi profile");
+  }
+}
+
 bool validSensorName(const char *name, size_t length) {
   if (length >= SENSOR_NAME_SIZE) return false;
   if (length && (name[0] == ' ' || name[length - 1] == ' ')) return false;
@@ -323,6 +413,68 @@ void sendJson(int status, JsonDocument &doc) {
 }
 void sendError(int status, const char *message) {
   JsonDocument doc; doc["error"] = message; sendJson(status, doc);
+}
+
+void sendWifiProfiles() {
+  JsonDocument doc;
+  const String active = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String();
+  auto networks = doc["networks"].to<JsonArray>();
+  for (size_t i = 0; i < WIFI_PROFILE_LIMIT; ++i) {
+    const auto &profile = wifiProfiles.entries[i];
+    if (!profile.ssid[0]) continue;
+    auto entry = networks.add<JsonObject>();
+    entry["ssid"] = profile.ssid;
+    entry["preferred"] = i == wifiProfiles.preferred;
+    entry["active"] = active == profile.ssid;
+  }
+  doc["limit"] = WIFI_PROFILE_LIMIT;
+  sendJson(200, doc);
+}
+
+void updateWifiProfiles() {
+  JsonDocument request;
+  if (server.arg("plain").length() > 1024 || deserializeJson(request, server.arg("plain"))) {
+    return sendError(400, "Неверные данные Wi-Fi");
+  }
+  const auto ssid = request["ssid"].as<JsonString>();
+  if (ssid.isNull() || !ssid.size() || ssid.size() > 32 || strlen(ssid.c_str()) != ssid.size()) {
+    return sendError(400, "Имя сети должно содержать от 1 до 32 байт");
+  }
+  const char *action = request["action"] | "save";
+  int8_t index = findWifiProfile(ssid.c_str());
+  WifiProfiles updated = wifiProfiles;
+  if (!strcmp(action, "save")) {
+    const auto password = request["password"].as<JsonString>();
+    const size_t length = password.size();
+    if (password.isNull() || strlen(password.c_str()) != length || length > 64 ||
+        (length && (length < 8 || (length == 64 && strspn(password.c_str(), "0123456789abcdefABCDEF") != 64)))) {
+      return sendError(400, "Введите пароль WPA от 8 до 63 байт, 64 шестнадцатеричных знака или оставьте поле пустым для открытой сети");
+    }
+    if (index < 0) index = findWifiProfile("");
+    if (index < 0) return sendError(409, "Список Wi-Fi заполнен");
+    auto &profile = updated.entries[index];
+    profile = {};
+    strlcpy(profile.ssid, ssid.c_str(), sizeof(profile.ssid));
+    strlcpy(profile.password, password.c_str(), sizeof(profile.password));
+    if (!updated.entries[updated.preferred].ssid[0]) updated.preferred = index;
+  } else {
+    if (index < 0) return sendError(404, "Сеть не найдена");
+    if (!strcmp(action, "prefer")) updated.preferred = index;
+    else if (!strcmp(action, "remove")) {
+      if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == ssid.c_str()) {
+        return sendError(409, "Нельзя удалить сеть, к которой сейчас подключён шлюз");
+      }
+      updated.entries[index] = {};
+      if (index == updated.preferred) {
+        for (size_t i = 0; i < WIFI_PROFILE_LIMIT; ++i) {
+          if (updated.entries[i].ssid[0]) { updated.preferred = i; break; }
+        }
+      }
+    } else return sendError(400, "Неизвестное действие");
+  }
+  if ((updated.preferred != wifiProfiles.preferred || memcmp(updated.entries, wifiProfiles.entries, sizeof(updated.entries))) &&
+      !saveWifiProfiles(updated)) return sendError(500, "Не удалось сохранить Wi-Fi");
+  sendWifiProfiles();
 }
 void sendStatus() {
   JsonDocument doc;
@@ -880,7 +1032,11 @@ void startWeb() {
   server.on("/api/settings", HTTP_GET, sendSettings);
   server.on("/api/settings", HTTP_POST, updateSettings);
   server.on("/api/sensor", HTTP_POST, updateSensorSettings);
+  server.on("/api/wifi/networks", HTTP_GET, sendWifiProfiles);
+  server.on("/api/wifi/networks", HTTP_POST, updateWifiProfiles);
   server.on("/api/wifi/reset", HTTP_POST, []() {
+    WifiProfiles empty{};
+    if (!saveWifiProfiles(empty)) return sendError(500, "Не удалось сбросить Wi-Fi");
     server.send(200, "text/plain; charset=utf-8", "Connect to Wemos-Receiver at 192.168.4.1");
     wifiResetPending = true;
   });
@@ -895,8 +1051,53 @@ void startPortal() {
   portalActive = wifiManager.getConfigPortalActive();
   Serial.println("[wifi] Setup portal: Wemos-Receiver / 192.168.4.1");
 }
+
+void collectWifiCandidates(int count) {
+  for (auto &candidate : wifiCandidates) candidate.rssi = WIFI_UNSEEN_RSSI;
+  for (int i = 0; i < count; ++i) {
+    const String ssid = WiFi.SSID(i);
+    if (!ssid.length()) continue;
+    const int8_t index = findWifiProfile(ssid.c_str());
+    if (index < 0 || index == wifiRecoveryPrimary) continue;
+    const bool open = WiFi.encryptionType(i) == ENC_TYPE_NONE;
+    if (open != (wifiProfiles.entries[index].password[0] == 0)) continue;
+    auto &candidate = wifiCandidates[index];
+    const int32_t rssi = WiFi.RSSI(i);
+    if (rssi <= candidate.rssi) continue;
+    const auto *bssid = WiFi.BSSID(i);
+    if (!bssid) continue;
+    candidate.rssi = rssi;
+    candidate.channel = WiFi.channel(i);
+    memcpy(candidate.bssid, bssid, sizeof(candidate.bssid));
+  }
+  WiFi.scanDelete();
+  wifiScanning = false;
+  wifiScanned = true;
+}
+
+int8_t strongestWifiCandidate() {
+  int32_t strongest = WIFI_UNSEEN_RSSI;
+  int8_t selected = -1;
+  for (size_t i = 0; i < WIFI_PROFILE_LIMIT; ++i) {
+    if (wifiCandidates[i].rssi <= strongest || !wifiProfiles.entries[i].ssid[0]) continue;
+    strongest = wifiCandidates[i].rssi;
+    selected = i;
+  }
+  return selected;
+}
+
+void connectWifiProfile(int8_t index, const WifiCandidate *candidate = nullptr) {
+  const auto &profile = wifiProfiles.entries[index];
+  Serial.printf("[wifi] Attempt %u to connect to %s\n", ++wifiAttempts, profile.ssid);
+  wifiTarget = index;
+  WiFi.disconnect(false, false);
+  WiFi.begin(profile.ssid, profile.password, candidate ? candidate->channel : 0,
+             candidate ? candidate->bssid : nullptr);
+  wifiLastAttempt = millis();
+}
+
 void serviceWifi() {
-  if (portalActive) {
+  if (portalActive && !wifiScanning) {
     wifiManager.process();
     portalActive = wifiManager.getConfigPortalActive();
   }
@@ -904,9 +1105,11 @@ void serviceWifi() {
     if (!wifiConfigured || wifiRecovering) {
       Serial.printf("[wifi] Connected to %s, IP: %s\n", WiFi.SSID().c_str(),
                     WiFi.localIP().toString().c_str());
+      wifiTarget = findWifiProfile(WiFi.SSID().c_str());
     }
     wifiConfigured = true;
     wifiRecovering = false;
+    if (wifiScanning) collectWifiCandidates(WiFi.scanComplete());
     if (portalActive) {
       wifiManager.stopConfigPortal();
       portalActive = wifiManager.getConfigPortalActive();
@@ -921,19 +1124,46 @@ void serviceWifi() {
     wifiRecovering = true;
     wifiLostAt = now;
     wifiAttempts = 0;
+    wifiScanned = false;
+    wifiRecoveryPrimary = wifiTarget >= 0 ? wifiTarget : wifiProfiles.preferred;
   }
   if (wifiAttempts && now - wifiLastAttempt < WIFI_RETRY_MS) return;
-  if (wifiAttempts >= WIFI_MAX_ATTEMPTS) {
-    Serial.println("[wifi] Five attempts failed; restarting");
-    ESP.restart();
+  if (!portalActive && now - wifiLostAt >= WIFI_PORTAL_AFTER_MS && !wifiScanning) startPortal();
+  if (WiFi.status() == WL_CONNECTED) return;
+  if (wifiAttempts < WIFI_PRIMARY_ATTEMPTS) {
+    connectWifiProfile(wifiRecoveryPrimary);
     return;
   }
-  if (!portalActive && now - wifiLostAt >= WIFI_PORTAL_AFTER_MS) startPortal();
-  if (WiFi.status() == WL_CONNECTED) return;
-  Serial.printf("[wifi] Connecting to saved network (%u/%u)\n", ++wifiAttempts, WIFI_MAX_ATTEMPTS);
-  // WiFiManager may disable STA when it opens the portal. begin() re-enables it.
-  if (!WiFi.reconnect()) WiFi.begin();
-  wifiLastAttempt = millis();
+  if (!wifiScanned) {
+    if (!wifiScanning) {
+      Serial.println("[wifi] Searching for saved backup networks");
+      WiFi.disconnect(false, false);
+      wifiScanStartedAt = now;
+      const int result = WiFi.scanNetworks(true, true);
+      if (result == WIFI_SCAN_RUNNING) { wifiScanning = true; return; }
+      collectWifiCandidates(result);
+    } else {
+      const int result = WiFi.scanComplete();
+      if (result == WIFI_SCAN_RUNNING && now - wifiScanStartedAt < 8000) return;
+      collectWifiCandidates(result);
+    }
+  }
+  const int8_t alternative = strongestWifiCandidate();
+  if (alternative >= 0) {
+    connectWifiProfile(alternative, &wifiCandidates[alternative]);
+    wifiCandidates[alternative].rssi = WIFI_UNSEEN_RSSI;
+  } else if (wifiAttempts < WIFI_MAX_ATTEMPTS) connectWifiProfile(wifiRecoveryPrimary);
+  else {
+    Serial.println("[wifi] Reconnection attempts exhausted; restarting");
+    ESP.restart();
+  }
+}
+
+bool resetWifiProfiles() {
+  WifiProfiles empty{};
+  if (!saveWifiProfiles(empty)) return false;
+  wifiManager.resetSettings();
+  return true;
 }
 void setup() {
   Serial.begin(115200);
@@ -959,10 +1189,13 @@ void setup() {
   mqtt.beginWill(mqttBase + "/availability", true, 1);
   mqtt.print(GATEWAY_OFFLINE); mqtt.endWill();
   WiFi.persistent(false); WiFi.mode(WIFI_STA); WiFi.setSleepMode(WIFI_NONE_SLEEP);
+  WiFi.setAutoReconnect(false);
   wifiManager.setConfigPortalBlocking(false); wifiManager.setConnectTimeout(5);
-  bool reset = resetWifiAtBoot();
-  if (reset) wifiManager.resetSettings();
-  wifiConfigured = !reset && wifiManager.getWiFiIsSaved();
+  wifiManager.setSaveConfigCallback(rememberPortalNetwork);
+  loadWifiProfiles();
+  if (resetWifiAtBoot() && !resetWifiProfiles()) Serial.println("[wifi] Profile reset failed");
+  wifiConfigured = wifiProfiles.entries[wifiProfiles.preferred].ssid[0];
+  if (wifiConfigured) WiFi.disconnect(false, false);
   if (!wifiConfigured) startPortal();
 }
 void loop() {
@@ -970,7 +1203,9 @@ void loop() {
   receiveRadio();
   serviceSensorTimeouts();
   if (wifiResetPending) {
-    wifiResetPending = false; disconnectMqtt(); wifiManager.resetSettings(); ESP.restart();
+    wifiResetPending = false; disconnectMqtt();
+    wifiManager.resetSettings();
+    ESP.restart();
   }
   serviceWifi();
   updateStatusLed();

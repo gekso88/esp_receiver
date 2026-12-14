@@ -26,6 +26,7 @@ dialog{width:min(420px,calc(100% - 24px));border:1px solid #dce8ed;border-radius
 .form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:17px}label.field{display:block;font-size:13px;font-weight:600}.field input{display:block;margin-top:7px;width:100%;padding:11px 12px;border:1px solid #bfced5;border-radius:9px;font:inherit;font-weight:400}
 button{border:0;border-radius:9px;padding:12px 18px;background:#087db3;color:white;font:inherit;font-weight:600;cursor:pointer}button.secondary{background:#e6eff3;color:#215268}button:disabled{opacity:.5;cursor:wait}.actions{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:20px}
 .note{color:#607985;font-size:13px}.message{font-size:13px;min-height:20px}.error{color:#b33f31}.topic{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
+.wifi-row{display:flex;justify-content:space-between;align-items:center;gap:8px 14px;flex-wrap:wrap;padding:10px 0;border-bottom:1px solid #e6edef}.wifi-row strong{overflow-wrap:anywhere}.wifi-actions{display:flex;gap:8px;flex-wrap:wrap}.wifi-actions button{padding:6px 10px;font-size:13px}
 @media(max-width:700px){.grid,.form{grid-template-columns:1fr}main{padding:20px 12px}h1{font-size:23px}.card{padding:18px}}
 </style></head><body><main>
 <header><div><h1>ESP-receiver · Шлюз -  Приёмник</h1><p class="sub">Радиодатчики воды · Wemos D1 mini</p></div><div id="overall" class="pill">Подключение…</div></header>
@@ -61,8 +62,14 @@ button{border:0;border-radius:9px;padding:12px 18px;background:#087db3;color:whi
  </div><div class="actions"><button type="submit">Сохранить MQTT</button><span id="save-message" class="message" role="status"></span></div></form>
  <p class="note">Топик: <span id="topic" class="topic">—</span>/sensor/&lt;ID&gt;/state · Имя в поле <code>sensor_name</code></p>
 </section>
-<section class="card"><h2>Сеть и устройство</h2><p class="note">Чтобы выбрать другой роутер, нажмите кнопку ниже. Приёмник перезапустится и создаст сеть <b>Wemos-Receiver</b>; подключитесь к ней и откройте <b>192.168.4.1</b>. Можно также удерживать кнопку D7–GND около 4 секунд при включении.</p>
- <div class="actions"><button id="wifi-reset" class="secondary" type="button">Сменить Wi-Fi</button><span id="wifi-message" class="message" role="status"></span></div>
+<section class="card"><h2>Сети Wi-Fi</h2>
+ <p id="wifi-limit" class="note"></p><ul id="wifi-networks" class="sensor-list"></ul>
+ <form id="wifi-form"><div class="form">
+  <label class="field">Имя сети (SSID)<input id="wifi-ssid" maxlength="32" required autocomplete="off"></label>
+  <label class="field">Пароль Wi-Fi<input id="wifi-password" type="password" maxlength="64" autocomplete="new-password" placeholder="Пусто для открытой сети"></label>
+ </div><div class="actions"><button type="submit">Сохранить сеть</button><span id="wifi-message" class="message" role="status"></span></div></form>
+ <p class="note">Чтобы изменить пароль, сохраните то же имя сети с новым паролем. Сброс удаляет все сети и открывает портал <b>Wemos-Receiver</b> по адресу <b>192.168.4.1</b>.</p>
+ <div class="actions"><button id="wifi-reset" class="secondary" type="button">Сбросить все сети Wi-Fi</button></div>
  <p id="device-detail" class="note">—</p></section>
 </main><script>
 const $=id=>document.getElementById(id);
@@ -227,6 +234,25 @@ async function refresh(){
 }
 async function loadSettings(){try{const s=await api('/api/settings');$('mqtt-enabled').checked=s.mqtt_enabled;$('mqtt-host').value=s.mqtt_host||'';$('mqtt-port').value=s.mqtt_port||1883;$('mqtt-user').value=s.mqtt_user||'';text('topic',s.mqtt_topic);$('mqtt-password').placeholder=s.mqtt_password_set?'Пароль сохранён · пусто — оставить':'Пароль не задан'}catch(e){text('save-message',e.message)}}
 $('settings-form').addEventListener('submit',async e=>{e.preventDefault();const host=$('mqtt-host').value.trim(),port=Number($('mqtt-port').value),enabled=$('mqtt-enabled').checked;if(!Number.isInteger(port)||port<1||port>65535||(enabled&&!host)){text('save-message','Проверьте адрес и порт брокера');return}const body={mqtt_enabled:enabled,mqtt_host:host,mqtt_port:port,mqtt_user:$('mqtt-user').value};if($('clear-password').checked)body.mqtt_password='';else if($('mqtt-password').value)body.mqtt_password=$('mqtt-password').value;try{await post('/api/settings',body);$('mqtt-password').value='';$('clear-password').checked=false;text('save-message','Настройки сохранены');await loadSettings();await refresh()}catch(err){text('save-message',err.message)}});
-$('wifi-reset').addEventListener('click',async()=>{if(!confirm('Удалить сохранённый Wi-Fi и открыть портал настройки?'))return;try{await api('/api/wifi/reset',{method:'POST'});text('wifi-message','Подключитесь к Wemos-Receiver и откройте 192.168.4.1')}catch(e){text('wifi-message',e.message)}});
-loadSettings();refresh();setInterval(refresh,3000);
+function renderWifiNetworks(settings){
+ text('wifi-limit',`Сохранено ${settings.networks.length} из ${settings.limit}. После трёх неудачных попыток шлюз ищет сохранённую сеть с самым сильным сигналом.`);
+ const list=$('wifi-networks');list.replaceChildren();
+ for(const network of settings.networks){
+  const row=document.createElement('li');row.className='wifi-row';
+  const label=document.createElement('div');const name=document.createElement('strong');name.textContent=network.ssid;label.append(name);
+  const status=document.createElement('div');status.className='detail';status.textContent=[network.active?'Подключено':'',network.preferred?'Основная при запуске':''].filter(Boolean).join(' · ');label.append(status);row.append(label);
+  const buttons=document.createElement('div');buttons.className='wifi-actions';
+  for(const [action,title] of [['prefer','Сделать основной'],['remove','Удалить']]){
+   if(action==='prefer'&&network.preferred||action==='remove'&&network.active)continue;
+   const button=document.createElement('button');button.type='button';button.className='secondary';button.textContent=title;
+   button.addEventListener('click',async()=>{button.disabled=true;try{renderWifiNetworks(await post('/api/wifi/networks',{action,ssid:network.ssid}));text('wifi-message','Настройки Wi-Fi сохранены')}catch(e){text('wifi-message',e.message)}finally{button.disabled=false}});
+   buttons.append(button);
+  }
+  row.append(buttons);list.append(row);
+ }
+}
+async function loadWifiNetworks(){try{renderWifiNetworks(await api('/api/wifi/networks'))}catch(e){text('wifi-message',e.message)}}
+$('wifi-form').addEventListener('submit',async e=>{e.preventDefault();try{renderWifiNetworks(await post('/api/wifi/networks',{ssid:$('wifi-ssid').value,password:$('wifi-password').value}));e.target.reset();text('wifi-message','Сеть сохранена')}catch(err){text('wifi-message',err.message)}});
+$('wifi-reset').addEventListener('click',async()=>{if(!confirm('Удалить все сохранённые сети Wi-Fi и открыть портал настройки?'))return;try{await api('/api/wifi/reset',{method:'POST'});text('wifi-message','Подключитесь к Wemos-Receiver и откройте 192.168.4.1')}catch(e){text('wifi-message',e.message)}});
+loadSettings();loadWifiNetworks();refresh();setInterval(refresh,3000);
 </script></body></html>)HTML";
