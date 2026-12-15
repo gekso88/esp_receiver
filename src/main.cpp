@@ -19,7 +19,7 @@ constexpr uint8_t RADIO_PIN = 14, WIFI_BUTTON_PIN = 13;
 constexpr size_t MAX_SENSORS = 32;
 constexpr size_t SENSOR_LIMIT = 20;
 constexpr size_t SENSOR_NAME_SIZE = 25;
-constexpr unsigned long RADIO_BURST_MS = 1500, WIFI_PORTAL_AFTER_MS = 30000;
+constexpr unsigned long RADIO_BURST_MS = 1500;
 constexpr unsigned long WIFI_RETRY_MS = 15000;
 constexpr uint8_t WIFI_MAX_ATTEMPTS = 5;
 constexpr uint8_t WIFI_PRIMARY_ATTEMPTS = 3;
@@ -80,7 +80,9 @@ bool wifiScanning = false, wifiScanned = false;
 uint8_t wifiAttempts = 0;
 int8_t wifiTarget = -1, wifiRecoveryPrimary = -1;
 unsigned long wifiScanStartedAt = 0;
-unsigned long wifiLostAt = 0, wifiLastAttempt = 0, nextMqttAttempt = 0, lastPacketAt = 0;
+unsigned long wifiLastAttempt = 0, nextMqttAttempt = 0, lastPacketAt = 0;
+WiFiEventHandler wifiDisconnectHandler;
+uint8_t wifiLastDisconnectReason = 0;
 unsigned long radioLastLevelChangeAt = 0;
 uint32_t radioSampleChanges = 0;
 bool lastRadioLevel = false;
@@ -486,6 +488,7 @@ void sendStatus() {
   doc["wifi_ssid"] = wifi ? WiFi.SSID() : "";
   doc["wifi_ip"] = wifi ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
   doc["wifi_rssi"] = wifi ? WiFi.RSSI() : 0;
+  doc["wifi_last_disconnect_reason"] = wifiLastDisconnectReason;
   doc["mqtt_enabled"] = mqttEnabled;
   doc["mqtt_connected"] = mqtt.connected();
   doc["mqtt_last_error"] = lastMqttError;
@@ -1090,9 +1093,10 @@ void connectWifiProfile(int8_t index, const WifiCandidate *candidate = nullptr) 
   const auto &profile = wifiProfiles.entries[index];
   Serial.printf("[wifi] Attempt %u to connect to %s\n", ++wifiAttempts, profile.ssid);
   wifiTarget = index;
-  WiFi.disconnect(false, false);
-  WiFi.begin(profile.ssid, profile.password, candidate ? candidate->channel : 0,
-             candidate ? candidate->bssid : nullptr);
+  // Keep the SDK settings when retrying the same network, including an in-progress association.
+  if (!candidate && WiFi.SSID() == profile.ssid && WiFi.psk() == profile.password) WiFi.begin();
+  else WiFi.begin(profile.ssid, profile.password, candidate ? candidate->channel : 0,
+                  candidate ? candidate->bssid : nullptr);
   wifiLastAttempt = millis();
 }
 
@@ -1122,14 +1126,11 @@ void serviceWifi() {
   const unsigned long now = millis();
   if (!wifiRecovering) {
     wifiRecovering = true;
-    wifiLostAt = now;
     wifiAttempts = 0;
     wifiScanned = false;
     wifiRecoveryPrimary = wifiTarget >= 0 ? wifiTarget : wifiProfiles.preferred;
   }
   if (wifiAttempts && now - wifiLastAttempt < WIFI_RETRY_MS) return;
-  if (!portalActive && now - wifiLostAt >= WIFI_PORTAL_AFTER_MS && !wifiScanning) startPortal();
-  if (WiFi.status() == WL_CONNECTED) return;
   if (wifiAttempts < WIFI_PRIMARY_ATTEMPTS) {
     connectWifiProfile(wifiRecoveryPrimary);
     return;
@@ -1152,7 +1153,15 @@ void serviceWifi() {
   if (alternative >= 0) {
     connectWifiProfile(alternative, &wifiCandidates[alternative]);
     wifiCandidates[alternative].rssi = WIFI_UNSEEN_RSSI;
-  } else if (wifiAttempts < WIFI_MAX_ATTEMPTS) connectWifiProfile(wifiRecoveryPrimary);
+    return;
+  }
+  if (!portalActive) {
+    startPortal();
+    // Give the configuration portal time to be used if the last backup just failed.
+    if (wifiAttempts >= WIFI_MAX_ATTEMPTS) { wifiLastAttempt = millis(); return; }
+  }
+  if (WiFi.status() == WL_CONNECTED) return;
+  if (wifiAttempts < WIFI_MAX_ATTEMPTS) connectWifiProfile(wifiRecoveryPrimary);
   else {
     Serial.println("[wifi] Reconnection attempts exhausted; restarting");
     ESP.restart();
@@ -1189,13 +1198,17 @@ void setup() {
   mqtt.beginWill(mqttBase + "/availability", true, 1);
   mqtt.print(GATEWAY_OFFLINE); mqtt.endWill();
   WiFi.persistent(false); WiFi.mode(WIFI_STA); WiFi.setSleepMode(WIFI_NONE_SLEEP);
-  WiFi.setAutoReconnect(false);
+  WiFi.setAutoReconnect(true);
+  wifiDisconnectHandler = WiFi.onStationModeDisconnected([](const WiFiEventStationModeDisconnected &event) {
+    wifiLastDisconnectReason = event.reason;
+  });
   wifiManager.setConfigPortalBlocking(false); wifiManager.setConnectTimeout(5);
   wifiManager.setSaveConfigCallback(rememberPortalNetwork);
   loadWifiProfiles();
   if (resetWifiAtBoot() && !resetWifiProfiles()) Serial.println("[wifi] Profile reset failed");
   wifiConfigured = wifiProfiles.entries[wifiProfiles.preferred].ssid[0];
-  if (wifiConfigured) WiFi.disconnect(false, false);
+  if (wifiConfigured && WiFi.status() == WL_CONNECTED && WiFi.SSID() != wifiProfiles.entries[wifiProfiles.preferred].ssid)
+    WiFi.disconnect(false, false);
   if (!wifiConfigured) startPortal();
 }
 void loop() {
